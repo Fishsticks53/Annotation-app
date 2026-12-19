@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Annotate",
+  "version": "0.0.0",
+  "description": "Pick an element in your local React app, see where its styles come from, and edit or hand it to your coding agent.",
+  "minimum_chrome_version": "144",
+  "action": {
+    "default_title": "Open Annotate"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": ["sidePanel"]
+}

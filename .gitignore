@@ -1,0 +1,16 @@
+node_modules
+dist
+dist-ssr
+*.tsbuildinfo
+*.local
+*.log
+
+# Annotation helper state (queue, tokens, screenshots)
+.annotate/
+
+# Editors and OS
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.sw?
