@@ -2,7 +2,7 @@
   "name": "@annotate/vite-plugin",
   "version": "0.0.0",
   "private": true,
-  "description": "Dev-only Vite plugin that will stamp host JSX elements with their source location.",
+  "description": "Dev-only Vite plugin that stamps host JSX elements with their source location (data-ann-loc).",
   "type": "module",
   "exports": {
     ".": {
@@ -13,7 +13,11 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "magic-string": "^1.5.1"
   },
   "peerDependencies": {
     "vite": "^8.0.0"
