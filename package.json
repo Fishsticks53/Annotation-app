@@ -10,7 +10,8 @@
     "dev": "pnpm --filter \"@annotate/demo^...\" build && pnpm --filter @annotate/demo dev",
     "build": "pnpm -r build",
     "typecheck": "pnpm --filter @annotate/vite-plugin build && pnpm -r typecheck",
-    "lint": "oxlint"
+    "lint": "oxlint",
+    "test": "pnpm --filter @annotate/vite-plugin build && pnpm -r --if-present test && pnpm --filter @annotate/demo check:stamps"
   },
   "devDependencies": {
     "oxlint": "^1.98.0",

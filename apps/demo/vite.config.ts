@@ -4,6 +4,6 @@ import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
 export default defineConfig({
-  // annotate() is dev-only (apply: 'serve'); it never touches `vite build`.
+  // annotate() stamps host elements with data-ann-loc. Dev-only (apply: 'serve'), so `vite build` output has none.
   plugins: [annotate(), react(), tailwindcss()],
 })

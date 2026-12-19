@@ -108,6 +108,10 @@ importers:
         version: 7.1.2
 
   packages/vite-plugin:
+    dependencies:
+      magic-string:
+        specifier: ^1.5.1
+        version: 1.5.1
     devDependencies:
       '@types/node':
         specifier: ^26.6.12
