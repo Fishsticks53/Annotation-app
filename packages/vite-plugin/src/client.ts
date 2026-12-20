@@ -1,9 +1,11 @@
 /**
  * Source of a small dev-only script that logs the source location of the
- * element under the pointer on Alt+click (Option+click on macOS). It is a
- * stand-in until the extension's picker lands in milestone 3.
+ * element under the pointer on Alt+click (Option+click on macOS). It is
+ * handy without the extension installed.
  *
- * The click is swallowed so Alt+click on a link or button only logs.
+ * The click is swallowed so Alt+click on a link or button only logs. While the
+ * extension's picker is on, it marks <html> with data-annotate-inspecting and
+ * uses Alt+click itself to cycle layers, so the logger steps aside.
  */
 export function altClickLoggerSource(attribute: string): string {
   const attr = JSON.stringify(attribute)
@@ -12,6 +14,7 @@ const attr = ${attr};
 const selector = '[' + CSS.escape(attr) + ']';
 addEventListener('click', (event) => {
   if (!event.altKey || event.button !== 0) return;
+  if (document.documentElement.hasAttribute('data-annotate-inspecting')) return;
   const target = event.target instanceof Element ? event.target : null;
   if (!target) return;
   event.preventDefault();

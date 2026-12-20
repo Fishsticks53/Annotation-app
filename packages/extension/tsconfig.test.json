@@ -7,5 +7,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["src/helper-client.ts", "test"]
+  "include": ["src/helper-client.ts", "src/picked.ts", "src/messages.ts", "src/content/layers.ts", "test"]
 }

@@ -66,6 +66,8 @@ describe('vite dev', () => {
       const withLogger = await on.transformIndexHtml('/', INDEX_HTML)
       assert.match(withLogger, /data-annotate="alt-click-log"/)
       assert.match(withLogger, /event\.altKey/)
+      // Steps aside while the extension's picker owns Alt+click.
+      assert.match(withLogger, /data-annotate-inspecting/)
       const withoutLogger = await off.transformIndexHtml('/', INDEX_HTML)
       assert.doesNotMatch(withoutLogger, /alt-click-log/)
     } finally {

@@ -1,13 +1,14 @@
-import { useState, type ButtonHTMLAttributes, type FormEvent } from 'react'
-import type { HelperHealth, ResolvedLocation } from '../helper-client.ts'
-import type { ConnectionStatus } from '../messages.ts'
-import { useWorker } from './useWorker.ts'
+import { useEffect, useState, type ButtonHTMLAttributes, type FormEvent } from 'react'
+import type { Grade } from '../content/layers.ts'
+import type { HelperHealth } from '../helper-client.ts'
+import { EMPTY_TAB_STATE, type ConnectionStatus, type PanelRequest, type Selection, type TabState } from '../messages.ts'
+import { useActiveTab, useWorker } from './useWorker.ts'
 
-// Side panel. Milestone 2 adds pairing with the helper and a manual location
-// lookup; milestone 3 fills in the selected element, milestone 4 the style
-// panel, milestone 6 the queue.
+// Side panel. Milestone 2 added pairing with the helper; milestone 3 adds the
+// picker and the selected element's source; milestone 4 adds the style panel,
+// milestone 6 the queue.
 export function App() {
-  const { status, request } = useWorker()
+  const { status, tabStates, request, rememberTab } = useWorker()
 
   return (
     <main className="flex min-h-screen flex-col gap-4 bg-white p-4 text-sm text-zinc-900">
@@ -42,7 +43,7 @@ export function App() {
               Unpair
             </Button>
           </section>
-          <LookupForm request={request} />
+          <Picker request={request} tabStates={tabStates} rememberTab={rememberTab} />
         </>
       )}
     </main>
@@ -146,56 +147,187 @@ function PairForm({ helpers, request }: { helpers: HelperHealth[]; request: Requ
   )
 }
 
-function LookupForm({ request }: { request: RequestFn }) {
-  const [stamp, setStamp] = useState('')
-  const [result, setResult] = useState<ResolvedLocation | null>(null)
+function Picker({
+  request,
+  tabStates,
+  rememberTab,
+}: Pick<ReturnType<typeof useWorker>, 'request' | 'tabStates' | 'rememberTab'>) {
+  const tab = useActiveTab()
+  if (!tab) return null
+  if (!tab.inspectable) {
+    return (
+      <section className="rounded-lg border border-dashed border-zinc-300 p-4 text-zinc-600">
+        Open your app on localhost or 127.0.0.1 in this tab to pick elements.
+      </section>
+    )
+  }
+  // Keyed by tab, so switching tabs starts with a clean error line.
+  return (
+    <TabPicker
+      key={tab.id}
+      tabId={tab.id}
+      state={tabStates.get(tab.id) ?? EMPTY_TAB_STATE}
+      request={request}
+      rememberTab={rememberTab}
+    />
+  )
+}
+
+function TabPicker({
+  tabId,
+  state,
+  request,
+  rememberTab,
+}: { tabId: number; state: TabState } & Pick<ReturnType<typeof useWorker>, 'request' | 'rememberTab'>) {
   const [error, setError] = useState<string | null>(null)
 
-  const submit = async (event: FormEvent) => {
-    event.preventDefault()
+  // Load the stored state when the panel opens or the active tab changes.
+  useEffect(() => {
+    request<TabState>({ type: 'get-tab', tabId })
+      .then((loaded) => rememberTab(tabId, loaded))
+      .catch(() => {})
+  }, [tabId, request, rememberTab])
+
+  const run = (body: PanelRequest) => {
     setError(null)
-    setResult(null)
-    try {
-      setResult((await request({ type: 'resolve', stamp: stamp.trim() })) ?? null)
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure))
-    }
+    request(body).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
+  const { inspecting, frozen } = state.page
+
+  return (
+    <>
+      <section className="flex flex-col gap-3 rounded-lg border border-zinc-200 p-4">
+        <div className="flex gap-2">
+          <Button onClick={() => run({ type: 'inspect', tabId, on: !inspecting })}>
+            {inspecting ? 'Stop picking' : 'Pick an element'}
+          </Button>
+          <Button variant="quiet" onClick={() => run({ type: 'freeze', tabId, on: !frozen })}>
+            {frozen ? 'Unfreeze page' : 'Freeze page'}
+          </Button>
+        </div>
+        <ul className="flex flex-col gap-1 text-xs text-zinc-500">
+          <li>
+            <Key>Alt+Shift+A</Key> starts or stops picking. Click selects, <Key>Alt</Key>+click moves to the layer below.
+          </li>
+          <li>
+            <Key>F</Key> on the page or <Key>Alt+Shift+F</Key> freezes it, so menus and tooltips opened by scripts stay open.
+            Menus that open on CSS hover alone still close.
+          </li>
+          <li>
+            <Key>Esc</Key> unfreezes, then stops picking.
+          </li>
+        </ul>
+        {error && <p className="text-red-700">{error}</p>}
+      </section>
+      <SelectionCard selection={state.selection} tabId={tabId} run={run} />
+    </>
+  )
+}
+
+const GRADE_TONE: Record<Grade, string> = {
+  exact: 'bg-emerald-100 text-emerald-800',
+  likely: 'bg-amber-100 text-amber-800',
+  guess: 'bg-zinc-100 text-zinc-600',
+}
+
+function SelectionCard({
+  selection,
+  tabId,
+  run,
+}: {
+  selection: Selection | null
+  tabId: number
+  run: (body: PanelRequest) => void
+}) {
+  const [copied, setCopied] = useState(false)
+  if (!selection) {
+    return <p className="px-1 text-zinc-500">Nothing selected yet.</p>
+  }
+  const { element, location } = selection
+  const where = location ? `${location.file}:${location.line}:${location.column}` : null
+
+  const copy = async () => {
+    if (!where) return
+    await navigator.clipboard.writeText(where)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
   }
 
   return (
-    <section className="flex flex-col gap-3 rounded-lg border border-dashed border-zinc-300 p-4">
-      <p className="text-zinc-600">
-        The element picker arrives in milestone 3. Until then, paste a <code className="rounded bg-zinc-100 px-1">data-ann-loc</code>{' '}
-        value (Alt+click an element and copy it from the page console) to check the helper finds it.
-      </p>
-      <form onSubmit={(event) => void submit(event)} className="flex gap-2">
-        <input
-          className="min-w-0 flex-1 rounded-md border border-zinc-300 px-2 py-1.5 font-mono text-xs"
-          placeholder="src/components/plan-card.tsx:12:5"
-          value={stamp}
-          onChange={(event) => setStamp(event.target.value)}
-        />
-        <Button type="submit" disabled={!stamp.trim()}>
-          Look up
-        </Button>
-      </form>
-      {error && <p className="text-red-700">{error}</p>}
-      {result && (
-        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-          <dt className="text-zinc-500">File</dt>
-          <dd className="font-mono">
-            {result.file}:{result.line}:{result.column}
-          </dd>
-          <dt className="text-zinc-500">Element</dt>
-          <dd className="font-mono">&lt;{result.tag}&gt;</dd>
+    <section className="flex flex-col gap-3 rounded-lg border border-zinc-200 p-4">
+      <header className="flex items-center justify-between gap-2">
+        <p className="font-mono text-sm">
+          &lt;{element.tag}&gt;{' '}
+          <span className="text-xs text-zinc-500">
+            {element.width}×{element.height}
+          </span>
+        </p>
+        {location && <span className={`rounded-full px-2 py-0.5 text-xs ${GRADE_TONE[location.grade]}`}>{location.grade}</span>}
+      </header>
+
+      {selection.resolving && <p className="text-zinc-500">Looking up the source…</p>}
+
+      {location && where && (
+        <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1 text-xs">
           <dt className="text-zinc-500">Component</dt>
-          <dd>{result.component ?? 'none'}</dd>
-          <dt className="text-zinc-500">Grade</dt>
-          <dd>{result.grade}</dd>
+          <dd>{location.component ?? 'none (outside a component)'}</dd>
+          <dt className="text-zinc-500">File</dt>
+          <dd className="flex min-w-0 items-baseline gap-2">
+            <span className="min-w-0 break-all font-mono">{location.file}</span>
+          </dd>
+          <dt className="text-zinc-500">Line</dt>
+          <dd className="flex items-baseline gap-2 font-mono">
+            {location.line}:{location.column}
+            <button type="button" className="text-zinc-500 underline hover:text-zinc-800" onClick={() => void copy()}>
+              {copied ? 'Copied' : 'Copy file:line'}
+            </button>
+          </dd>
+          {location.tag !== element.tag && (
+            <>
+              <dt className="text-zinc-500">Stamped tag</dt>
+              <dd className="font-mono">&lt;{location.tag}&gt;</dd>
+            </>
+          )}
         </dl>
       )}
+
+      {location && <p className="text-xs text-zinc-500">{gradeNote(location.grade, element)}</p>}
+
+      {!selection.resolving && selection.error && (
+        <div className="flex flex-col gap-2">
+          <p className="text-red-700">{selection.error}</p>
+          {element.stamp && (
+            <p className="break-all font-mono text-xs text-zinc-500">The page says: {element.stamp}</p>
+          )}
+        </div>
+      )}
+
+      <div className="flex gap-2">
+        {!selection.resolving && selection.error && element.stamp && (
+          <Button variant="quiet" onClick={() => run({ type: 'retry', tabId })}>
+            Try again
+          </Button>
+        )}
+        <Button variant="quiet" onClick={() => run({ type: 'clear', tabId })}>
+          Clear selection
+        </Button>
+      </div>
     </section>
   )
+}
+
+function gradeNote(grade: Grade, element: Selection['element']): string {
+  if (grade === 'exact') return 'Exact: this element carries its own source stamp, checked against the file on disk.'
+  if (grade === 'likely') {
+    return `Likely: this element has no stamp of its own, so this is where your code renders the nearest stamped ancestor${
+      element.stampedTag ? ` <${element.stampedTag}>` : ''
+    }. The element itself comes from a library, a portal or raw HTML.`
+  }
+  return 'Guess: found by searching the source, not by a stamp.'
+}
+
+function Key({ children }: { children: string }) {
+  return <kbd className="rounded border border-zinc-300 bg-zinc-50 px-1 font-mono text-[11px] text-zinc-700">{children}</kbd>
 }
 
 function Button({

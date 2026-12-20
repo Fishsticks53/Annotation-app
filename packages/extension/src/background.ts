@@ -11,7 +11,21 @@ import {
   discoverHelpers,
   type ResolvedLocation,
 } from './helper-client.ts'
-import { PANEL_PORT, type ConnectionStatus, type PanelRequestMessage, type WorkerMessage } from './messages.ts'
+import { gradeFor } from './content/layers.ts'
+import {
+  EMPTY_TAB_STATE,
+  PANEL_PORT,
+  type ConnectionStatus,
+  type ContentCommand,
+  type ContentMessage,
+  type PageState,
+  type PanelRequestMessage,
+  type PickedElement,
+  type Selection,
+  type TabState,
+  type WorkerMessage,
+} from './messages.ts'
+import { isInspectableUrl, sanitizePageState, sanitizePicked } from './picked.ts'
 
 interface StoredPairing {
   port: number
@@ -51,7 +65,7 @@ chrome.runtime.onConnect.addListener((port) => {
 })
 
 async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): Promise<void> {
-  const reply = (body: { ok: true; result?: ResolvedLocation } | { ok: false; error: string }) =>
+  const reply = (body: { ok: true; result?: unknown } | { ok: false; error: string }) =>
     post(port, { type: 'reply', requestId: message.requestId, ...body })
   try {
     switch (message.type) {
@@ -64,9 +78,22 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
       case 'unpair':
         await unpair()
         return reply({ ok: true })
-      case 'resolve': {
-        const live = await ensureConnection()
-        return reply({ ok: true, result: await live.call<ResolvedLocation>('resolve', { stamp: message.stamp }) })
+      case 'get-tab':
+        return reply({ ok: true, result: await readTab(message.tabId) })
+      case 'inspect':
+        await commandTab(message.tabId, { type: 'set-inspect', on: message.on })
+        return reply({ ok: true })
+      case 'freeze':
+        await commandTab(message.tabId, { type: 'set-freeze', on: message.on })
+        return reply({ ok: true })
+      case 'clear':
+        await commandTab(message.tabId, { type: 'clear-selection' }).catch(() => {})
+        await writeTab(message.tabId, { ...(await readTab(message.tabId)), selection: null })
+        return reply({ ok: true })
+      case 'retry': {
+        const selection = (await readTab(message.tabId)).selection
+        if (selection) await resolveSelection(message.tabId, selection.element, selection.pickedAt)
+        return reply({ ok: true })
       }
     }
   } catch (error) {
@@ -180,6 +207,130 @@ function closeConnection(): void {
   const old = connection
   connection = null
   old?.close()
+}
+
+// --- picker: content scripts, commands and per-tab state -------------------
+
+// Messages from content scripts. Only this extension's own content scripts can
+// send them, but what they carry was read from the page, so it is checked.
+chrome.runtime.onMessage.addListener((raw: ContentMessage, sender) => {
+  const tabId = sender.tab?.id
+  if (sender.id !== chrome.runtime.id || tabId === undefined || sender.frameId !== 0) return
+  if (!isInspectableUrl(sender.url ?? sender.tab?.url)) return
+  void onContentMessage(tabId, raw).catch((error: unknown) => console.error('[annotate] content message failed', error))
+})
+
+async function onContentMessage(tabId: number, raw: ContentMessage): Promise<void> {
+  switch (raw?.type) {
+    case 'page-ready':
+      // A new page in the tab: the old selection pointed at elements that are gone.
+      await writeTab(tabId, EMPTY_TAB_STATE)
+      return
+    case 'page-state': {
+      const page = sanitizePageState(raw.state)
+      if (page) await writeTab(tabId, { ...(await readTab(tabId)), page })
+      return
+    }
+    case 'picked': {
+      const element = sanitizePicked(raw.element)
+      if (element) await resolveSelection(tabId, element, Date.now())
+      return
+    }
+  }
+}
+
+// Keyboard shortcuts from the manifest's "commands" (changeable at chrome://extensions/shortcuts).
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (tab?.id === undefined) return
+  const message: ContentCommand | null =
+    command === 'toggle-inspect' ? { type: 'toggle-inspect' } : command === 'toggle-freeze' ? { type: 'toggle-freeze' } : null
+  if (!message) return
+  commandTab(tab.id, message).catch((error: unknown) => {
+    console.warn('[annotate]', error instanceof Error ? error.message : error)
+  })
+})
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabStates.delete(tabId)
+  void chrome.storage.session.remove(tabKey(tabId))
+})
+
+/**
+ * Looks up the picked element's stamp on the helper and stores the result.
+ * `pickedAt` tells a late answer for an older pick apart from the current one.
+ */
+async function resolveSelection(tabId: number, element: PickedElement, pickedAt: number): Promise<void> {
+  const base = { element, pickedAt, location: null, error: null, resolving: false }
+  if (!element.stamp) {
+    await writeTab(tabId, {
+      ...(await readTab(tabId)),
+      selection: { ...base, error: 'This element has no source location. It was not rendered from a stamped .tsx or .jsx file.' },
+    })
+    return
+  }
+  await writeTab(tabId, { ...(await readTab(tabId)), selection: { ...base, resolving: true } })
+
+  let update: Partial<Selection>
+  try {
+    const live = await ensureConnection()
+    const found = await live.call<ResolvedLocation>('resolve', { stamp: element.stamp })
+    update = { location: { ...found, grade: gradeFor(element.ownStamp, found.grade) } }
+  } catch (error) {
+    update = { error: error instanceof Error ? error.message : String(error) }
+  }
+
+  const current = await readTab(tabId)
+  if (current.selection?.pickedAt !== pickedAt) return // a newer pick replaced this one
+  await writeTab(tabId, { ...current, selection: { ...current.selection, ...update, resolving: false } })
+}
+
+/**
+ * Sends a command to the tab's content script and stores the page state it
+ * answers with. Tabs opened before the extension was installed or reloaded
+ * have no content script yet, so it is injected once and the command retried.
+ */
+async function commandTab(tabId: number, message: ContentCommand): Promise<PageState> {
+  const tab = await chrome.tabs.get(tabId)
+  if (!isInspectableUrl(tab.url)) throw new Error('Annotate works on pages served from localhost or 127.0.0.1.')
+  let answer: unknown
+  try {
+    answer = await chrome.tabs.sendMessage(tabId, message, { frameId: 0 })
+  } catch {
+    await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['content.js'] })
+    answer = await chrome.tabs.sendMessage(tabId, message, { frameId: 0 })
+  }
+  const page = sanitizePageState(answer)
+  if (!page) throw new Error('The page did not answer. Reload it and try again.')
+  await writeTab(tabId, { ...(await readTab(tabId)), page })
+  return page
+}
+
+// Per-tab state lives in chrome.storage.session, so it outlasts the service
+// worker being stopped and is cleared when the browser closes. The map is a
+// cache in front of it; writes go through a queue so updates never interleave.
+const tabStates = new Map<number, TabState>()
+let tabWrites: Promise<unknown> = Promise.resolve()
+
+function tabKey(tabId: number): string {
+  return `tab:${tabId}`
+}
+
+async function readTab(tabId: number): Promise<TabState> {
+  await tabWrites
+  const cached = tabStates.get(tabId)
+  if (cached) return cached
+  const stored = (await chrome.storage.session.get(tabKey(tabId)))[tabKey(tabId)] as TabState | undefined
+  const state = stored ?? EMPTY_TAB_STATE
+  tabStates.set(tabId, state)
+  return state
+}
+
+function writeTab(tabId: number, state: TabState): Promise<void> {
+  tabStates.set(tabId, state)
+  for (const panel of panels) post(panel, { type: 'tab-state', tabId, state })
+  const write = tabWrites.then(() => chrome.storage.session.set({ [tabKey(tabId)]: state }))
+  tabWrites = write.catch(() => {})
+  return write
 }
 
 async function readPairing(): Promise<StoredPairing | null> {
