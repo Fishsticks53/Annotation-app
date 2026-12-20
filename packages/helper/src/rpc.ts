@@ -11,6 +11,8 @@ export const RpcErrorCode = {
   PairingFailed: -32002,
   /** The stamp could not be resolved. `data.reason` is a ResolveErrorCode. */
   ResolveFailed: -32010,
+  /** An edit was refused or could not be written. `data.reason` says why. */
+  EditFailed: -32020,
 } as const
 
 export type RpcId = string | number | null

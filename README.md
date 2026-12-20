@@ -2,7 +2,7 @@
 
 Click an element in a running React + Vite + Tailwind app, see exactly which Tailwind class or CSS rule set each style, then either save a class edit straight to the source file (manual mode) or hand a precise request to any coding agent (agent mode).
 
-This repo is at **milestone 4**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, and a side panel that shows where the picked element lives and where each of its styles comes from. Edits come next.
+This repo is at **milestone 5**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, and manual mode: static Tailwind class swaps and plain text edits written straight to the source file, with undo. The annotation queue comes next.
 
 ## What's here
 
@@ -10,8 +10,8 @@ This repo is at **milestone 4**: the demo app, the dev-only Vite plugin that tag
 | --- | --- | --- |
 | `apps/demo` | React 19 + Vite 8 + Tailwind v4 pricing page built from shadcn-style components (`cn()`, `cva` variants) | Working |
 | `packages/vite-plugin` | Dev-only Vite plugin that stamps host JSX with `data-ann-loc="file:line:col"` | Working (milestone 1) |
-| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair` and the `resolve` and `relativize` RPCs work (milestones 2, 4); other commands are stubs (milestones 6, 7) |
-| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4) |
+| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair` and the `resolve`, `relativize`, `applyEdit` and `undo` RPCs work (milestones 2, 4, 5); other commands are stubs (milestones 6, 7) |
+| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5) |
 
 The demo deliberately mixes the class forms the tool has to handle: plain string literals, a template literal, `cn()` with conditionals, and `cva` variants.
 
@@ -132,6 +132,43 @@ Checked by `test/demo-provenance.test.ts`: 30 elements of the demo, rendered thr
 
 Limits for now: styles of pseudo-elements (`::placeholder`, `::before`) are not listed. Container queries are shown as "not checked". Stylesheets from another origin without CORS can't be read, and the panel says how many were skipped. Holding `:hover` to read hover styles live needs the DevTools Protocol (milestone 10); until then they are listed as waiting on hover.
 
+## Manual edits (milestone 5)
+
+Pick an element that carries its own stamp (grade **exact**) and the side panel shows **Edit in code** under it:
+
+- **Classes**: every class written as a plain string in the element's `className` is a chip. Click a chip to swap it (`p-4` to `p-6`), use × to remove it, or add a class with the box below, choosing when it applies (always, hover, focus, a breakpoint or dark mode) so the right variant prefix goes in front. Raw values such as `p-[17px]` get a note that they skip your theme.
+- **Text**: a plain JSX text child, such as `<h2>Pricing</h2>`, can be edited in place.
+- The page shows the draft as you go, on every element rendered from the same line. Nothing touches the file until **Save to code**; **Discard** puts the page back.
+- When one line renders several elements (every `<Card>` on the page), the panel says so and asks you to press Save a second time.
+- **Undo last edit** takes back the newest edit the helper wrote, in whichever file. It refuses if that file changed since, so it never overwrites newer work.
+
+What can be written, by `className` form:
+
+| Form | Example | Manual edit |
+| --- | --- | --- |
+| String literal | `className="p-4 bg-white"` | Yes |
+| Template literal, no `${}` | ``className={`p-4 bg-white`}`` | Yes |
+| `cn()`, `clsx()`, `cx()`, `twMerge()`, `twJoin()`, `classnames()` | `cn('p-4', active && 'bg-blue-500')` | Only the plain literal arguments, here `p-4`. Classes under a condition are shown as conditional and refused |
+| Variable, cva variant, `${}` template, other calls | `className={styles}`, `cn(buttonVariants({ size }))` | No: refused with a reason. Classes the page shows but the source doesn't write are shown dashed |
+| No `className` | `<main>` | A class can be added, which adds `className="…"`, unless props are spread onto the element |
+| Plain JSX text child | `<h2>Pricing</h2>` | Yes, single-line text. Text mixed with `{expressions}` or elements is refused |
+
+How the helper writes, in order: it checks the stamp as `resolve` does (inside the project after symlinks, a `.tsx` or `.jsx` file outside `node_modules`, at a location the plugin stamps); if the file changed since you picked the element, it checks the same tag still sits at that line and column and that the classes or text you are changing are still there; it replaces only the characters of the targeted class or text (so comments, formatting, line endings and the rest of the file stay byte-for-byte the same); it parses the result and gives up if it would not parse; it writes a temp file and renames it over the original; and it records the change in `.annotate/history.jsonl` for undo. Writes to a file run one at a time and at least 120 ms apart, because Vite's watcher drops a change that follows another within about 50 ms. Text is written with `{`, `}`, `<` and `>` as entities, so the page shows exactly what you typed.
+
+Checked by `packages/extension/test/demo-edit.test.ts`: a copy of the demo runs under its own Vite dev server, a client that pairs like the extension swaps a class and edits text through `applyEdit`, and the test waits for Vite's watcher, renders the app again and checks the new class (with Tailwind's CSS for it) and text, all within a second (about 250 ms here). It also checks that undo restores the file byte for byte, that Button's cva classes are refused, and that only the plain literal of a `cn()` call is written. That runs in Node, not in Chrome; the panel and the live preview have not been tried in a real browser yet.
+
+How often manual mode can write, measured with `pnpm --filter @annotate/helper refusal-rate <folder>` on three public Tailwind projects (counted per element in the source, not per element on the page):
+
+| Project | Elements with a className | All classes editable | Some editable | None editable | Plain text editable |
+| --- | --- | --- | --- | --- | --- |
+| shadcn-ui/taxonomy | 333 | 80% | 16% | 4% | 73% |
+| vercel/ai-chatbot | 369 | 75% | 22% | 3% | 72% |
+| nextjs/saas-starter | 157 | 92% | 6% | 2% | 64% |
+
+The few "none editable" elements are the shared, cva-built ones such as Button, which a page renders many times, so on screen the share is higher than in the source.
+
+Limits for now: picking from the Tailwind scale or theme colors (the spec's pickers) is not built yet; you type class names. Conflicting utilities are only tidied by swapping a chip, not by detecting that a new `p-6` clashes with `p-4`. Prettier with `prettier-plugin-tailwindcss` is not run after a write. Elements without their own stamp (grade **likely**) can't be edited by hand. Edits to a file an agent is working on are not blocked yet; that comes with the queue in milestone 6.
+
 ## Build order
 
 Source mapping comes first, because every later milestone depends on it.
@@ -143,7 +180,7 @@ Source mapping comes first, because every later milestone depends on it.
 | 2 | Helper skeleton and pairing (done) |
 | 3 | Extension picker and panel shell (done) |
 | 4 | Style provenance (CSSOM) (done) |
-| 5 | Manual class and text edits |
+| 5 | Manual class and text edits (done) |
 | 6 | Annotation queue |
 | 7 | CLI and skill file |
 | 8 | Owner-stack fallback |

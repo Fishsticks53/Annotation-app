@@ -1,6 +1,8 @@
 // Talks to the local helper. Kept free of chrome.* APIs so it can be tested
 // in Node against a real helper.
 
+import type { ClassAttrInfo, TextInfo } from './edit/model.ts'
+
 /** Ports the helper may use (spec: Communication and security). */
 export const HELPER_PORTS: readonly number[] = Array.from({ length: 10 }, (_, i) => 5750 + i)
 export const HELPER_HOST = '127.0.0.1'
@@ -13,6 +15,7 @@ export const RpcErrorCode = {
   Unauthorized: -32001,
   PairingFailed: -32002,
   ResolveFailed: -32010,
+  EditFailed: -32020,
 } as const
 
 export interface HelperHealth {
@@ -33,6 +36,32 @@ export interface ResolvedLocation {
   grade: 'exact' | 'likely' | 'guess'
   usage: { file: string; line: number; grade: string } | null
   fileHash: string
+  /** The className as written, and which classes manual mode can change. */
+  classAttr: ClassAttrInfo
+  /** The text, when it is a plain JSX text child. */
+  text: TextInfo
+}
+
+/** What the helper's applyEdit returns. */
+export interface EditResult {
+  file: string
+  line: number
+  fileHash: string
+  historyId: string
+  reresolved: boolean
+  before: string
+  after: string
+  ms: number
+}
+
+/** What the helper's undo returns. */
+export interface UndoResult {
+  file: string
+  line: number
+  fileHash: string
+  undid: string
+  before: string
+  after: string
 }
 
 export class RpcError extends Error {

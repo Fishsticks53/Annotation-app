@@ -2,12 +2,13 @@ import { useEffect, useState, type ButtonHTMLAttributes, type FormEvent } from '
 import type { Grade } from '../content/layers.ts'
 import type { HelperHealth } from '../helper-client.ts'
 import { EMPTY_TAB_STATE, type ConnectionStatus, type PanelRequest, type Selection, type TabState } from '../messages.ts'
+import { EditPanel } from './EditPanel.tsx'
 import { StylePanel } from './StylePanel.tsx'
 import { useActiveTab, useWorker } from './useWorker.ts'
 
 // Side panel. Milestone 2 added pairing with the helper, milestone 3 the
-// picker and the selected element's source, milestone 4 the style panel.
-// Milestone 5 makes classes editable, milestone 6 adds the queue.
+// picker and the selected element's source, milestone 4 the style panel,
+// milestone 5 manual class and text edits. Milestone 6 adds the queue.
 export function App() {
   const { status, tabStates, request, rememberTab } = useWorker()
 
@@ -221,6 +222,18 @@ function TabPicker({
         {error && <p className="text-red-700">{error}</p>}
       </section>
       <SelectionCard selection={state.selection} tabId={tabId} run={run} />
+      {state.selection?.location && state.selection.location.grade === 'exact' && state.selection.element.ownStamp && (
+        <EditPanel
+          // A new pick or a saved edit (new file hash) starts a fresh draft.
+          key={`${state.selection.pickedAt}:${state.selection.location.fileHash}`}
+          tabId={tabId}
+          location={state.selection.location}
+          instances={state.selection.element.instances}
+          pageClasses={state.selection.styles?.classes.map((c) => c.name) ?? []}
+          lastEdit={state.selection.lastEdit}
+          request={request}
+        />
+      )}
       {state.selection && (
         <StylePanel
           styles={state.selection.styles}

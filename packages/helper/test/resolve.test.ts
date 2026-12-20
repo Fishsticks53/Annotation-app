@@ -41,7 +41,22 @@ describe('resolveStamp', () => {
       grade: 'exact',
       usage: null,
       fileHash: createHash('sha256').update(CARD_TSX).digest('hex'),
+      classAttr: {
+        kind: 'call',
+        callee: 'cn',
+        staticParts: ['rounded-lg'],
+        editable: ['rounded-lg'],
+        conditional: [],
+        dynamic: true,
+        canAdd: true,
+        addRefusal: null,
+        spreadAfter: false,
+      },
+      text: { editable: false, value: null, reason: 'This element has no text of its own.' },
     })
+    const heading = await resolveStamp(root, 'src/components/Card.tsx:6:7')
+    assert.deepEqual(heading.text, { editable: true, value: 'Title', reason: null })
+    assert.equal(heading.classAttr.kind, 'none')
     assert.equal((await resolveStamp(root, 'src/components/Card.tsx:6:7')).tag, 'h2')
   })
 

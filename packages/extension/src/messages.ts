@@ -2,6 +2,7 @@
 // - side panel <-> service worker, over a long-lived chrome.runtime port named "panel"
 // - content script <-> service worker, over chrome.runtime / chrome.tabs messages
 
+import type { ClassOp, ElementChange } from './edit/model.ts'
 import type { HelperHealth, ResolvedLocation } from './helper-client.ts'
 import type { Grade } from './content/layers.ts'
 import type { StyleReport } from './styles/report.ts'
@@ -33,6 +34,8 @@ export interface PickedElement {
   stampedTag: string | null
   width: number
   height: number
+  /** How many elements on the page carry the same stamp (0 without an own stamp). Saving an edit changes all of them. */
+  instances: number
 }
 
 /** Whether the picker is on in a tab, and whether the page is frozen. */
@@ -56,6 +59,28 @@ export interface Selection {
   styles: StyleReport | null
   /** Why the styles could not be read, when they could not. */
   stylesError: string | null
+  /** The last edit saved or undone while this element was selected. */
+  lastEdit: LastEdit | null
+}
+
+/** A saved or undone edit, for the panel to confirm. */
+export interface LastEdit {
+  kind: 'saved' | 'undone'
+  file: string
+  line: number
+  before: string
+  after: string
+  /** Time to write, for saves. */
+  ms: number | null
+}
+
+/** The answer to an edit or undo request. A refusal is an answer, not an error, so its reason reaches the panel. */
+export type EditOutcome = { ok: true; edit: LastEdit } | { ok: false; reason: string; message: string }
+
+/** What the page previews while an edit is being drafted. */
+export interface EditPreview {
+  ops: ClassOp[]
+  text: string | null
 }
 
 /** Everything the side panel shows for one tab. */
@@ -76,6 +101,12 @@ export type PanelRequest =
   | { type: 'clear'; tabId: number }
   | { type: 'retry'; tabId: number }
   | { type: 'refresh-styles'; tabId: number }
+  /** Saves a change to the selected element's source. Answered with an EditOutcome. */
+  | { type: 'apply-edit'; tabId: number; change: ElementChange }
+  /** Undoes the newest edit the helper wrote. Answered with an EditOutcome. */
+  | { type: 'undo'; tabId: number }
+  /** Shows a drafted change on the page, or takes it back when preview is null. */
+  | { type: 'preview'; tabId: number; preview: EditPreview | null }
 
 export type PanelRequestMessage = PanelRequest & { requestId: number }
 
@@ -104,4 +135,8 @@ export type ContentCommand =
   | { type: 'clear-selection' }
   /** Reads the selected element's styles again and sends them as a "styles" message. */
   | { type: 'read-styles' }
+  /** Shows a drafted edit on every element with the selected element's stamp. Page only; nothing is saved. */
+  | { type: 'preview'; preview: EditPreview }
+  /** Ends the preview. `restore` puts the page back; after a save the hot reload brings the real change instead. */
+  | { type: 'end-preview'; restore: boolean }
   | { type: 'get-state' }

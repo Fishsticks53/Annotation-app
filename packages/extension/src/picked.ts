@@ -24,7 +24,9 @@ export function sanitizePicked(raw: unknown): PickedElement | null {
       : null
 
   const pickId = typeof value.pickId === 'number' && Number.isSafeInteger(value.pickId) && value.pickId >= 0 ? value.pickId : 0
-  return { pickId, tag, stamp, ownStamp, stampedTag, width: size(value.width), height: size(value.height) }
+  const instances =
+    ownStamp && typeof value.instances === 'number' && Number.isSafeInteger(value.instances) ? Math.max(1, Math.min(value.instances, 10_000)) : 0
+  return { pickId, tag, stamp, ownStamp, stampedTag, width: size(value.width), height: size(value.height), instances }
 }
 
 export function sanitizePageState(raw: unknown): PageState | null {

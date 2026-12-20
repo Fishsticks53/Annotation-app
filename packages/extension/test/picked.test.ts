@@ -5,8 +5,8 @@ import { isInspectableUrl, sanitizePageState, sanitizePicked } from '../src/pick
 describe('messages from the content script', () => {
   test('keeps a well-formed picked element', () => {
     assert.deepEqual(
-      sanitizePicked({ pickId: 3, tag: 'BUTTON', stamp: 'src/App.tsx:3:5', ownStamp: true, stampedTag: null, width: 99.6, height: 40 }),
-      { pickId: 3, tag: 'button', stamp: 'src/App.tsx:3:5', ownStamp: true, stampedTag: null, width: 100, height: 40 },
+      sanitizePicked({ pickId: 3, tag: 'BUTTON', stamp: 'src/App.tsx:3:5', ownStamp: true, stampedTag: null, width: 99.6, height: 40, instances: 4 }),
+      { pickId: 3, tag: 'button', stamp: 'src/App.tsx:3:5', ownStamp: true, stampedTag: null, width: 100, height: 40, instances: 4 },
     )
   })
 
@@ -22,8 +22,16 @@ describe('messages from the content script', () => {
     assert.equal(sanitizePicked({ tag: '<script>' }), null)
     assert.equal(sanitizePicked({ tag: 'a'.repeat(100) }), null)
     const long = sanitizePicked({ tag: 'div', stamp: 'x'.repeat(2000), ownStamp: true, width: Number.NaN, height: -5 })
-    assert.deepEqual(long, { pickId: 0, tag: 'div', stamp: null, ownStamp: false, stampedTag: null, width: 0, height: 0 })
+    assert.deepEqual(long, { pickId: 0, tag: 'div', stamp: null, ownStamp: false, stampedTag: null, width: 0, height: 0, instances: 0 })
     assert.equal(sanitizePicked({ tag: 'div', stampedTag: '"><img>', stamp: 's', ownStamp: false })?.stampedTag, null)
+  })
+
+  test('counts same-line instances only for an own stamp, within bounds', () => {
+    const base = { tag: 'button', stamp: 'src/App.tsx:3:5', width: 1, height: 1 }
+    assert.equal(sanitizePicked({ ...base, ownStamp: true, instances: 1e9 })?.instances, 10_000)
+    assert.equal(sanitizePicked({ ...base, ownStamp: true, instances: 0 })?.instances, 1)
+    assert.equal(sanitizePicked({ ...base, ownStamp: true, instances: '3' })?.instances, 0)
+    assert.equal(sanitizePicked({ ...base, ownStamp: false, instances: 3 })?.instances, 0)
   })
 
   test('checks page state', () => {
