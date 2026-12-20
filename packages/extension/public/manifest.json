@@ -16,10 +16,37 @@
   },
   "permissions": [
     "sidePanel",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "host_permissions": [
     "http://localhost/*",
     "http://127.0.0.1/*"
-  ]
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "commands": {
+    "toggle-inspect": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "Turn the element picker on or off"
+    },
+    "toggle-freeze": {
+      "suggested_key": {
+        "default": "Alt+Shift+F"
+      },
+      "description": "Freeze the page so menus and tooltips stay open while you pick"
+    }
+  }
 }

@@ -2,7 +2,7 @@
 
 Click an element in a running React + Vite + Tailwind app, see exactly which Tailwind class or CSS rule set each style, then either save a class edit straight to the source file (manual mode) or hand a precise request to any coding agent (agent mode).
 
-This repo is at **milestone 2**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, and a local helper the extension pairs with to look those locations up. The element picker, style panel and edits come next.
+This repo is at **milestone 3**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, and the extension's element picker with a side panel that shows where the picked element lives. The style panel and edits come next.
 
 ## What's here
 
@@ -11,7 +11,7 @@ This repo is at **milestone 2**: the demo app, the dev-only Vite plugin that tag
 | `apps/demo` | React 19 + Vite 8 + Tailwind v4 pricing page built from shadcn-style components (`cn()`, `cva` variants) | Working |
 | `packages/vite-plugin` | Dev-only Vite plugin that stamps host JSX with `data-ann-loc="file:line:col"` | Working (milestone 1) |
 | `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair` and the `resolve` RPC work (milestone 2); other commands are stubs (milestones 6, 7) |
-| `packages/extension` | Chrome MV3 extension with a side panel (React + Tailwind) | Pairs with the helper and looks up a pasted location (milestone 2); picker in milestone 3 |
+| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3) |
 
 The demo deliberately mixes the class forms the tool has to handle: plain string literals, a template literal, `cn()` with conditionals, and `cva` variants.
 
@@ -50,7 +50,7 @@ React 19 no longer records where an element was written (`_debugSource` is gone)
 - Files in `node_modules`, files outside the Vite root and files that fail to parse are left untouched.
 - It never writes to source files and never runs in `vite build`, so production output has no attributes.
 
-**Try it:** run `pnpm dev`, open http://localhost:5173, open the browser console and Alt+click (Option+click on macOS) any element. The console logs the tag and its `file:line:col`, or the nearest stamped ancestor for elements that came from somewhere else. Alt+click is swallowed so links and buttons don't fire. This logger is a stand-in until the extension's picker (milestone 3).
+**Try it:** run `pnpm dev`, open http://localhost:5173, open the browser console and Alt+click (Option+click on macOS) any element. The console logs the tag and its `file:line:col`, or the nearest stamped ancestor for elements that came from somewhere else. Alt+click is swallowed so links and buttons don't fire. It is handy without the extension; while the extension's picker is on, it steps aside and Alt+click cycles layers instead.
 
 Options, all optional:
 
@@ -72,7 +72,7 @@ The helper is a small Node server that runs next to `vite dev`, in the same fold
 1. `pnpm dev` in one terminal and `pnpm helper` in another. The helper prints its port and a 6-digit pairing code.
 2. Build and load the extension (above), then click its toolbar icon. The side panel finds the helper and asks for the code.
 3. Type the code and choose **Pair**. The panel shows the project as connected.
-4. Alt+click an element in the demo, copy the `file:line:col` from the console, paste it into **Look up**. The panel shows the file, tag, component and grade.
+4. Pick an element (next section).
 
 CLI commands, run in the project folder (or pass `--root <dir>`):
 
@@ -92,6 +92,28 @@ How it stays safe:
 
 The helper writes `.annotate/helper.json` (port, process id, project id) while it runs and removes it on exit. `.annotate/` is gitignored.
 
+## Picker and panel (milestone 3)
+
+With the helper paired and the demo open on localhost, start picking with **Pick an element** in the side panel or <kbd>Alt+Shift+A</kbd> on the page.
+
+| Input | What it does |
+| --- | --- |
+| Hover | Outlines the element under the pointer with a label: tag, `file:line`, size, and which layer you are on |
+| Click | Selects the outlined element and stops picking. The click never reaches the page, so links and buttons don't fire |
+| <kbd>Alt</kbd>+click | Moves the outline to the next layer under the pointer, wrapping back to the top. Wrappers with the same box that draw nothing are skipped |
+| <kbd>F</kbd> while picking, or <kbd>Alt+Shift+F</kbd> anywhere | Freezes the page: it stops hearing the pointer, focus and keys, and CSS animations pause, so menus and tooltips opened by scripts stay open while you pick inside them. Scrolling still works |
+| <kbd>Esc</kbd> | Unfreezes, then stops picking |
+
+The side panel then shows the element's tag and size, its component, file, line and column, and a grade:
+
+- **exact**: the element carries its own stamp, and the helper checked it against the file on disk.
+- **likely**: the element has no stamp (it came from a library, a portal or raw HTML), so the panel shows where your code renders its nearest stamped ancestor.
+- An element with no stamp anywhere above it gets no location. Owner stacks (milestone 8) will fill some of these in.
+
+How it works: the content script runs in every `http://localhost` and `http://127.0.0.1` tab from `document_start`, so its listeners run before the page's. It draws in a closed shadow root on a manual popover, which keeps it above the page's own dialogs and out of reach of page CSS. What it reads from the page is only display data; the helper still checks every stamp before trusting it. Tabs opened before the extension was loaded get the script injected the first time you pick. The shortcuts can be changed at `chrome://extensions/shortcuts`.
+
+Limits for now: menus that open on CSS `:hover` alone close when the pointer leaves, because holding `:hover` needs the DevTools Protocol (milestone 10). Elements inside iframes can't be picked.
+
 ## Build order
 
 Source mapping comes first, because every later milestone depends on it.
@@ -101,7 +123,7 @@ Source mapping comes first, because every later milestone depends on it.
 | 0 | Monorepo and demo app (done) |
 | 1 | Vite plugin stamping (done) |
 | 2 | Helper skeleton and pairing (done) |
-| 3 | Extension picker and panel shell |
+| 3 | Extension picker and panel shell (done) |
 | 4 | Style provenance (CSSOM) |
 | 5 | Manual class and text edits |
 | 6 | Annotation queue |

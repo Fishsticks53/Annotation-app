@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ResolvedLocation } from '../helper-client.ts'
-import { PANEL_PORT, type ConnectionStatus, type PanelRequest, type WorkerMessage } from '../messages.ts'
+import { PANEL_PORT, type ConnectionStatus, type PanelRequest, type TabState, type WorkerMessage } from '../messages.ts'
+import { isInspectableUrl } from '../picked.ts'
 
-type Waiter = { resolve: (result: ResolvedLocation | undefined) => void; reject: (error: Error) => void }
+type Waiter = { resolve: (result: unknown) => void; reject: (error: Error) => void }
 
-/** Connects to the service worker and exposes the helper status plus a request function. */
+/** Connects to the service worker and exposes the helper status, per-tab state and a request function. */
 export function useWorker() {
   const [status, setStatus] = useState<ConnectionStatus>({ kind: 'checking' })
+  const [tabStates, setTabStates] = useState<ReadonlyMap<number, TabState>>(new Map())
   const portRef = useRef<chrome.runtime.Port | null>(null)
   const waiters = useRef(new Map<number, Waiter>())
   const nextId = useRef(1)
@@ -21,6 +22,10 @@ export function useWorker() {
       port.onMessage.addListener((message: WorkerMessage) => {
         if (message.type === 'status') {
           setStatus(message.status)
+          return
+        }
+        if (message.type === 'tab-state') {
+          setTabStates((old) => new Map(old).set(message.tabId, message.state))
           return
         }
         const waiter = waiters.current.get(message.requestId)
@@ -43,13 +48,58 @@ export function useWorker() {
     }
   }, [])
 
-  const request = useCallback((body: PanelRequest) => {
+  const request = useCallback(<T = unknown>(body: PanelRequest) => {
     const requestId = nextId.current++
-    return new Promise<ResolvedLocation | undefined>((resolve, reject) => {
-      waiters.current.set(requestId, { resolve, reject })
+    return new Promise<T>((resolve, reject) => {
+      waiters.current.set(requestId, { resolve: resolve as (result: unknown) => void, reject })
       portRef.current?.postMessage({ ...body, requestId })
     })
   }, [])
 
-  return { status, request }
+  const rememberTab = useCallback((tabId: number, state: TabState) => {
+    setTabStates((old) => new Map(old).set(tabId, state))
+  }, [])
+
+  return { status, tabStates, request, rememberTab }
+}
+
+export interface ActiveTab {
+  id: number
+  /** True for http pages on localhost or 127.0.0.1, the only pages the picker runs on. */
+  inspectable: boolean
+}
+
+/** The active tab in the window this side panel belongs to. */
+export function useActiveTab(): ActiveTab | null {
+  const [tab, setTab] = useState<ActiveTab | null>(null)
+
+  useEffect(() => {
+    let windowId: number | undefined
+    let disposed = false
+
+    const read = async () => {
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true })
+      if (disposed) return
+      windowId = active?.windowId
+      setTab(active?.id === undefined ? null : { id: active.id, inspectable: isInspectableUrl(active.url) })
+    }
+
+    const onActivated = (info: chrome.tabs.OnActivatedInfo) => {
+      if (windowId === undefined || info.windowId === windowId) void read()
+    }
+    const onUpdated = (tabId: number, change: chrome.tabs.OnUpdatedInfo) => {
+      if ((change.url !== undefined || change.status !== undefined) && tabId === tab?.id) void read()
+    }
+
+    void read()
+    chrome.tabs.onActivated.addListener(onActivated)
+    chrome.tabs.onUpdated.addListener(onUpdated)
+    return () => {
+      disposed = true
+      chrome.tabs.onActivated.removeListener(onActivated)
+      chrome.tabs.onUpdated.removeListener(onUpdated)
+    }
+  }, [tab?.id])
+
+  return tab
 }
