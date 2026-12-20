@@ -25,11 +25,18 @@ import {
   type PageState,
   type PanelRequestMessage,
   type PickedElement,
+  type QueueOutcome,
   type Selection,
   type TabState,
   type WorkerMessage,
 } from './messages.ts'
 import { isInspectableUrl, sanitizePageState, sanitizePicked } from './picked.ts'
+import type { Anchor, AnchorState } from './queue/anchors.ts'
+import { ANNOTATION_ID, newAnnotationId, newOpId } from './queue/ids.ts'
+import { buildAddParams, sanitizeDescribed } from './queue/payload.ts'
+import { routeOf, samePage } from './queue/route.ts'
+import { QueueSync, type HelperCall } from './queue/sync.ts'
+import type { OutboxOp, ProposedChange, QueueView } from './queue/types.ts'
 import { sheetLabel, type StyleReport } from './styles/report.ts'
 import { sanitizeStyleReport } from './styles/sanitize.ts'
 
@@ -61,6 +68,7 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== PANEL_PORT || port.sender?.id !== chrome.runtime.id) return
   panels.add(port)
   post(port, { type: 'status', status })
+  void currentQueueView().then((view) => post(port, { type: 'queue', view }))
   port.onMessage.addListener((message: PanelRequestMessage) => void handle(port, message))
   port.onDisconnect.addListener(() => {
     panels.delete(port)
@@ -121,6 +129,26 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
           message.preview ? { type: 'preview', preview: message.preview } : { type: 'end-preview', restore: true },
         )
         return reply({ ok: true })
+      case 'queue-add':
+        return reply({ ok: true, result: await addAnnotation(message.tabId, message.text, message.proposed) })
+      case 'queue-reopen':
+        return reply({ ok: true, result: await changeAnnotation(message.id, 'reopen', message.text) })
+      case 'queue-remove':
+        return reply({ ok: true, result: await changeAnnotation(message.id, 'remove', '') })
+      case 'queue-show':
+        await showAnnotation(message.tabId, message.id)
+        return reply({ ok: true })
+      case 'queue-track':
+        await trackTab(message.tabId)
+        return reply({ ok: true })
+      case 'queue-sync':
+        await refreshQueue()
+        return reply({ ok: true })
+      case 'queue-dismiss': {
+        const pairing = await readPairing()
+        if (pairing) broadcastQueue(await queueSync.dismissFailures(pairing.projectId))
+        return reply({ ok: true })
+      }
     }
   } catch (error) {
     reply({ ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -132,6 +160,7 @@ async function refresh(): Promise<void> {
   const pairing = await readPairing()
   if (!pairing) {
     setStatus({ kind: 'unpaired', helpers: await discoverHelpers() })
+    broadcastQueue(null)
     return
   }
   try {
@@ -145,6 +174,8 @@ async function refresh(): Promise<void> {
       message: error instanceof Error ? error.message : String(error),
     })
   }
+  // Connected: send waiting changes and read the list. Offline: show the cached list.
+  await refreshQueue()
 }
 
 async function pair(port: number, code: string): Promise<void> {
@@ -161,6 +192,7 @@ async function pair(port: number, code: string): Promise<void> {
     live.close()
     throw error
   }
+  await refreshQueue()
 }
 
 /** Revokes the pairing on the helper too when it is reachable, then forgets the token. */
@@ -178,6 +210,7 @@ async function forget(): Promise<void> {
   await chrome.storage.local.remove(PAIRING_KEY)
   closeConnection()
   setStatus({ kind: 'unpaired', helpers: await discoverHelpers() })
+  broadcastQueue(null)
 }
 
 /**
@@ -218,6 +251,10 @@ async function ensureConnection(): Promise<HelperConnection> {
 
 function adopt(live: HelperConnection): void {
   connection = live
+  // An agent, the CLI or another window changed the queue: read it again.
+  live.onNotification((method) => {
+    if (method === 'queueChanged' && connection === live) scheduleQueueRefresh()
+  })
   live.onClose((code) => {
     if (connection !== live) return
     connection = null
@@ -251,6 +288,7 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
     case 'page-ready':
       // A new page in the tab: the old selection pointed at elements that are gone.
       await writeTab(tabId, EMPTY_TAB_STATE)
+      await trackTab(tabId)
       return
     case 'page-state': {
       const page = sanitizePageState(raw.state)
@@ -260,6 +298,12 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
     case 'picked': {
       const element = sanitizePicked(raw.element)
       if (element) await resolveSelection(tabId, element, Date.now(), { ...(await checkedStyles(raw.styles, raw.stylesError)), lastEdit: null })
+      return
+    }
+    case 'anchors': {
+      const results = sanitizeAnchors(raw.results)
+      const current = await readTab(tabId)
+      if (JSON.stringify(results) !== JSON.stringify(current.anchors)) await writeTab(tabId, { ...current, anchors: results })
       return
     }
     case 'styles': {
@@ -282,6 +326,12 @@ chrome.commands.onCommand.addListener((command, tab) => {
   commandTab(tab.id, message).catch((error: unknown) => {
     console.warn('[annotate]', error instanceof Error ? error.message : error)
   })
+})
+
+// A single-page app changing its route keeps the same document, so the content
+// script does not start again; Chrome still reports the new URL here.
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.url !== undefined && isInspectableUrl(change.url)) void trackTab(tabId, change.url).catch(() => {})
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -321,6 +371,164 @@ async function resolveSelection(
   const current = await readTab(tabId)
   if (current.selection?.pickedAt !== pickedAt) return // a newer pick replaced this one
   await writeTab(tabId, { ...current, selection: { ...current.selection, ...update, resolving: false } })
+}
+
+// --- annotation queue -----------------------------------------------------
+
+const queueSync = new QueueSync({
+  get: async (key) => (await chrome.storage.local.get(key))[key],
+  set: (key, value) => chrome.storage.local.set({ [key]: value }),
+})
+let queueTimer: ReturnType<typeof setTimeout> | null = null
+
+function queueCall(live: HelperConnection): HelperCall {
+  return (method, params) => live.call(method, params, 10_000)
+}
+
+/** The paired project's queue as last known, without asking the helper. */
+async function currentQueueView(): Promise<QueueView | null> {
+  const pairing = await readPairing()
+  return pairing ? queueSync.view(pairing.projectId) : null
+}
+
+/**
+ * Sends waiting changes and reads the queue when the helper is connected; uses
+ * the cached copy when it is not. Then looks for the annotations again in the
+ * tabs the panel has shown.
+ */
+async function refreshQueue(): Promise<void> {
+  const pairing = await readPairing()
+  if (!pairing) return broadcastQueue(null)
+  const live = connection?.isOpen ? connection : null
+  const view = live ? await queueSync.sync(pairing.projectId, queueCall(live)) : await queueSync.view(pairing.projectId)
+  broadcastQueue(view)
+  await Promise.all([...tabStates.keys()].map((tabId) => trackTab(tabId).catch(() => {})))
+}
+
+function scheduleQueueRefresh(): void {
+  if (queueTimer) clearTimeout(queueTimer)
+  queueTimer = setTimeout(() => {
+    queueTimer = null
+    void refreshQueue().catch((error: unknown) => console.warn('[annotate] queue refresh failed', error))
+  }, 100)
+}
+
+function broadcastQueue(view: QueueView | null): void {
+  for (const panel of panels) post(panel, { type: 'queue', view })
+}
+
+/**
+ * Adds the selected element to the queue. The id is made here, before the
+ * first send, so if the reply is lost the change waits in the outbox and is
+ * sent again with the same id, which the helper treats as the same annotation.
+ */
+async function addAnnotation(tabId: number, text: unknown, proposed: unknown): Promise<QueueOutcome> {
+  const pairing = await readPairing()
+  if (!pairing) return { ok: false, message: 'Pair with the helper first.' }
+  const request = typeof text === 'string' ? text.trim() : ''
+  if (!request) return { ok: false, message: 'Say what should change.' }
+  if (request.length > 4000) return { ok: false, message: 'Keep the request under 4,000 characters.' }
+  const selection = (await readTab(tabId)).selection
+  if (!selection) return { ok: false, message: 'Pick an element first.' }
+
+  const described = sanitizeDescribed(await askTab(tabId, { type: 'describe' }).catch(() => null))
+  if (!described || described.pickId !== selection.element.pickId || !isInspectableUrl(described.url)) {
+    return { ok: false, message: 'The selected element is no longer on the page. Pick it again.' }
+  }
+  const id = newAnnotationId()
+  const params = buildAddParams({
+    id,
+    text: request,
+    route: routeOf(described.url) ?? '/',
+    described,
+    styles: selection.styles,
+    proposed: sanitizeProposed(proposed),
+  })
+  const outcome = await submit(pairing.projectId, { kind: 'add', id, params, at: Date.now() })
+  void trackTab(tabId).catch(() => {})
+  return outcome
+}
+
+/** Reopens (with a follow-up) or removes an annotation. Works offline too: the change waits for the helper. */
+async function changeAnnotation(id: unknown, action: 'reopen' | 'remove', text: unknown): Promise<QueueOutcome> {
+  const pairing = await readPairing()
+  if (!pairing) return { ok: false, message: 'Pair with the helper first.' }
+  if (typeof id !== 'string' || !ANNOTATION_ID.test(id)) return { ok: false, message: 'Unknown annotation.' }
+  if (action === 'remove') return submit(pairing.projectId, { kind: 'remove', id, at: Date.now() })
+  const followUp = typeof text === 'string' ? text.trim() : ''
+  if (!followUp) return { ok: false, message: 'Say what is still wrong.' }
+  return submit(pairing.projectId, { kind: 'update', id, update: { opId: newOpId(), action, text: followUp.slice(0, 4000) }, at: Date.now() })
+}
+
+async function submit(projectId: string, op: OutboxOp): Promise<QueueOutcome> {
+  const live = await ensureConnection().catch(() => null)
+  const { view, failure, sent } = await queueSync.submit(projectId, op, live ? queueCall(live) : null)
+  broadcastQueue(view)
+  return failure ? { ok: false, message: failure.message } : { ok: true, id: op.id, sent }
+}
+
+/**
+ * Tells the tab's content script which annotations belong to its page, so it
+ * can look for them now and whenever the page changes. Pages from another app
+ * or route are left out, so a "Save" button on one page is not taken for the
+ * one an annotation on another page was made on.
+ */
+async function trackTab(tabId: number, knownUrl?: string): Promise<void> {
+  const url = knownUrl ?? (await chrome.tabs.get(tabId).catch(() => null))?.url
+  if (!isInspectableUrl(url)) return
+  const route = routeOf(url)
+  const view = await currentQueueView()
+  const annotations = (view?.items ?? []).flatMap(({ annotation }) => {
+    const anchor = annotation.targets[0]?.anchor
+    return anchor && samePage(annotation.page.url, url) ? [{ id: annotation.id, anchor }] : []
+  })
+  const ids = new Set(annotations.map((a) => a.id))
+  const current = await readTab(tabId)
+  const anchors = Object.fromEntries(Object.entries(current.anchors).filter(([id]) => ids.has(id)))
+  if (current.route !== route || Object.keys(anchors).length !== Object.keys(current.anchors).length) {
+    await writeTab(tabId, { ...current, route, anchors })
+  }
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'track', annotations } satisfies ContentCommand, { frameId: 0 })
+  } catch {
+    // No content script in the tab yet; it asks for this list when it starts.
+  }
+}
+
+async function showAnnotation(tabId: number, id: string): Promise<void> {
+  const view = await currentQueueView()
+  const anchor: Anchor | undefined = view?.items.find((item) => item.annotation.id === id)?.annotation.targets[0]?.anchor
+  if (!anchor) throw new Error('That annotation is not in the queue any more.')
+  await commandTab(tabId, { type: 'show-annotation', anchor })
+}
+
+const ANCHOR_STATES = new Set<AnchorState>(['found', 'moved', 'lost'])
+
+function sanitizeAnchors(raw: unknown): Record<string, AnchorState> {
+  if (typeof raw !== 'object' || raw === null) return {}
+  const out: Record<string, AnchorState> = {}
+  for (const [id, state] of Object.entries(raw).slice(0, 500)) {
+    if (ANNOTATION_ID.test(id) && ANCHOR_STATES.has(state as AnchorState)) out[id] = state as AnchorState
+  }
+  return out
+}
+
+function sanitizeProposed(raw: unknown): ProposedChange[] {
+  if (!Array.isArray(raw)) return []
+  return raw.slice(0, 50).flatMap((item): ProposedChange[] => {
+    if (typeof item !== 'object' || item === null) return []
+    const value = item as Record<string, unknown>
+    if (value.kind !== 'class' && value.kind !== 'text') return []
+    const text = (v: unknown) => (typeof v === 'string' ? v.slice(0, 2000) : null)
+    return [{ kind: value.kind, before: text(value.before), after: text(value.after) }]
+  })
+}
+
+/** Sends a message to the tab's content script and returns its answer as is. Does not inject the script. */
+async function askTab(tabId: number, message: ContentCommand): Promise<unknown> {
+  const tab = await chrome.tabs.get(tabId)
+  if (!isInspectableUrl(tab.url)) throw new Error('Annotate works on pages served from localhost or 127.0.0.1.')
+  return chrome.tabs.sendMessage(tabId, message, { frameId: 0 })
 }
 
 // --- manual edits ---------------------------------------------------------
@@ -465,8 +673,9 @@ async function readTab(tabId: number): Promise<TabState> {
   await tabWrites
   const cached = tabStates.get(tabId)
   if (cached) return cached
-  const stored = (await chrome.storage.session.get(tabKey(tabId)))[tabKey(tabId)] as TabState | undefined
-  const state = stored ?? EMPTY_TAB_STATE
+  const stored = (await chrome.storage.session.get(tabKey(tabId)))[tabKey(tabId)] as Partial<TabState> | undefined
+  // A state stored by an older version may lack newer fields.
+  const state: TabState = { ...EMPTY_TAB_STATE, ...stored }
   tabStates.set(tabId, state)
   return state
 }

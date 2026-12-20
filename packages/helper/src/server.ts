@@ -9,11 +9,13 @@ import { HELPER_HOST, HELPER_NAME, HELPER_PORT_RANGE, HELPER_VERSION } from './c
 import { EditError, EditManager } from './edits.ts'
 import { PairingManager } from './pairing.ts'
 import { relativizePaths } from './paths.ts'
+import { QueueError, QueueStore, type Annotation, type AnnotationStatus } from './queue.ts'
 import { ResolveError, resolveStamp } from './resolve.ts'
 import {
   RpcError,
   RpcErrorCode,
   errorMessage,
+  notificationMessage,
   parseRequest,
   resultMessage,
   stringParam,
@@ -39,6 +41,8 @@ export interface HelperOptions {
   now?: () => number
   /** How long a new WebSocket may stay open without pairing or saying hello. Defaults to 10 seconds. */
   authTimeoutMs?: number
+  /** Reads git branch, commit and dirty state for new annotations. Tests pass a stub. */
+  git?: (root: string) => Promise<Annotation['git']>
 }
 
 export interface RunningHelper {
@@ -48,6 +52,7 @@ export interface RunningHelper {
   projectName: string
   realRoot: string
   pairing: PairingManager
+  queue: QueueStore
   /** Revokes the pairing, closes every extension connection and issues a new code. */
   unpair(): Promise<{ wasPaired: boolean; code: string; expiresAt: number }>
   close(): Promise<void>
@@ -100,8 +105,20 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
   await pairing.load()
 
   const edits = new EditManager(realRoot, { now: options.now })
-  const cliToken = randomBytes(32).toString('base64url')
   const connections = new Set<Connection>()
+  // Every paired connection hears about queue changes, so the panel updates
+  // when an agent (milestone 7) or another tab changes an annotation.
+  const queue = new QueueStore(realRoot, {
+    now: options.now,
+    git: options.git,
+    onChange: (change) => {
+      const message = notificationMessage('queueChanged', change)
+      for (const connection of connections) {
+        if (connection.authed && connection.socket.readyState === connection.socket.OPEN) connection.socket.send(message)
+      }
+    },
+  })
+  const cliToken = randomBytes(32).toString('base64url')
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES })
   let port = 0
 
@@ -179,6 +196,26 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
         }
       case 'canUndo':
         return { canUndo: await edits.canUndo() }
+      case 'queue.add':
+        return queueCall(async () => {
+          const { annotation, created } = await queue.add(request.params)
+          if (created) log(`Queued ${annotation.id}: ${annotation.request.text.slice(0, 60)}`)
+          return { annotation, created }
+        })
+      case 'queue.list':
+        return queueCall(async () => {
+          const status = optionalParam(request.params, 'status')
+          if (status !== undefined && !STATUSES.has(status)) {
+            throw new QueueError('invalid', 'status must be draft, open, in_progress, done or failed')
+          }
+          return queue.list(status === undefined ? {} : { status: status as AnnotationStatus })
+        })
+      case 'queue.update':
+        return queueCall(async () => ({
+          annotation: await queue.update(stringParam(request.params, 'id'), (request.params as { update?: unknown }).update),
+        }))
+      case 'queue.remove':
+        return queueCall(() => queue.remove(stringParam(request.params, 'id')))
       case 'relativize': {
         const paths = typeof request.params === 'object' && request.params !== null ? (request.params as { paths?: unknown }).paths : undefined
         try {
@@ -305,6 +342,13 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
       }
       case 'unpair':
         return sendJson(res, 200, { result: await unpair() })
+      case 'list': {
+        const status = (body as { status?: unknown }).status
+        if (status !== undefined && (typeof status !== 'string' || !STATUSES.has(status))) {
+          return sendJson(res, 400, { error: 'status must be draft, open, in_progress, done or failed' })
+        }
+        return sendJson(res, 200, { result: await queue.list(status === undefined ? {} : { status: status as AnnotationStatus }) })
+      }
       default:
         return sendJson(res, 400, { error: 'unknown method' })
     }
@@ -333,6 +377,7 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
     projectName,
     realRoot,
     pairing,
+    queue,
     unpair,
     close() {
       closed ??= (async () => {
@@ -357,6 +402,24 @@ export class HelperStartError extends Error {
 
 export function formatCode(code: string): string {
   return `${code.slice(0, 3)} ${code.slice(3)}`
+}
+
+const STATUSES = new Set(['draft', 'open', 'in_progress', 'done', 'failed'])
+
+async function queueCall<T>(task: () => Promise<T>): Promise<T> {
+  try {
+    return await task()
+  } catch (error) {
+    if (error instanceof QueueError) throw new RpcError(RpcErrorCode.QueueFailed, error.message, { reason: error.code })
+    throw error
+  }
+}
+
+function optionalParam(params: unknown, name: string): string | undefined {
+  const value = typeof params === 'object' && params !== null ? (params as Record<string, unknown>)[name] : undefined
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') throw new QueueError('invalid', `params.${name} must be a string`)
+  return value
 }
 
 function editRpcError(error: unknown): unknown {

@@ -24,3 +24,22 @@ export {
   type TextInfo,
 } from './jsx-edit.ts'
 export { checkProjectFile, locateStamp, type LocatedStamp } from './resolve.ts'
+export {
+  QueueStore,
+  QueueError,
+  ANNOTATION_SCHEMA,
+  LEASE_MS,
+  isAnnotationId,
+  isOpId,
+  readGit,
+  type Anchor,
+  type AnchorState,
+  type Annotation,
+  type AnnotationStatus,
+  type ProposedChange,
+  type QueueChange,
+  type QueueErrorCode,
+  type QueueUpdate,
+  type Target,
+  type TargetStyle,
+} from './queue.ts'

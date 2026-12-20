@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { PANEL_PORT, type ConnectionStatus, type PanelRequest, type TabState, type WorkerMessage } from '../messages.ts'
+import type { QueueView } from '../queue/types.ts'
 import { isInspectableUrl } from '../picked.ts'
 
 type Waiter = { resolve: (result: unknown) => void; reject: (error: Error) => void }
@@ -8,6 +9,7 @@ type Waiter = { resolve: (result: unknown) => void; reject: (error: Error) => vo
 export function useWorker() {
   const [status, setStatus] = useState<ConnectionStatus>({ kind: 'checking' })
   const [tabStates, setTabStates] = useState<ReadonlyMap<number, TabState>>(new Map())
+  const [queue, setQueue] = useState<QueueView | null>(null)
   const portRef = useRef<chrome.runtime.Port | null>(null)
   const waiters = useRef(new Map<number, Waiter>())
   const nextId = useRef(1)
@@ -26,6 +28,10 @@ export function useWorker() {
         }
         if (message.type === 'tab-state') {
           setTabStates((old) => new Map(old).set(message.tabId, message.state))
+          return
+        }
+        if (message.type === 'queue') {
+          setQueue(message.view)
           return
         }
         const waiter = waiters.current.get(message.requestId)
@@ -60,13 +66,14 @@ export function useWorker() {
     setTabStates((old) => new Map(old).set(tabId, state))
   }, [])
 
-  return { status, tabStates, request, rememberTab }
+  return { status, tabStates, queue, request, rememberTab }
 }
 
 export interface ActiveTab {
   id: number
   /** True for http pages on localhost or 127.0.0.1, the only pages the picker runs on. */
   inspectable: boolean
+  url: string | undefined
 }
 
 /** The active tab in the window this side panel belongs to. */
@@ -81,7 +88,7 @@ export function useActiveTab(): ActiveTab | null {
       const [active] = await chrome.tabs.query({ active: true, currentWindow: true })
       if (disposed) return
       windowId = active?.windowId
-      setTab(active?.id === undefined ? null : { id: active.id, inspectable: isInspectableUrl(active.url) })
+      setTab(active?.id === undefined ? null : { id: active.id, inspectable: isInspectableUrl(active.url), url: active.url })
     }
 
     const onActivated = (info: chrome.tabs.OnActivatedInfo) => {

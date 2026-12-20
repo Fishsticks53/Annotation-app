@@ -10,6 +10,7 @@ const STYLE = `
 .box { position: fixed; box-sizing: border-box; display: none; border-radius: 2px; }
 .hover { border: 2px solid #2563eb; background: rgb(37 99 235 / 0.12); }
 .selected { border: 2px dashed #db2777; }
+.flash { border: 3px solid #f59e0b; background: rgb(245 158 11 / 0.15); border-radius: 4px; }
 .label {
   position: fixed; display: none; max-width: 80vw; padding: 2px 6px; border-radius: 4px;
   background: #1e3a8a; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -45,6 +46,7 @@ export class Overlay {
   #hoverBox: HTMLDivElement
   #hoverLabel: HTMLDivElement
   #selectedBox: HTMLDivElement
+  #flashBox: HTMLDivElement
   #banner: HTMLDivElement
 
   constructor() {
@@ -59,10 +61,11 @@ export class Overlay {
     const layer = document.createElement('div')
     layer.className = 'layer'
     this.#selectedBox = div('box selected')
+    this.#flashBox = div('box flash')
     this.#hoverBox = div('box hover')
     this.#hoverLabel = div('label')
     this.#banner = div('banner')
-    layer.append(this.#selectedBox, this.#hoverBox, this.#hoverLabel, this.#banner)
+    layer.append(this.#flashBox, this.#selectedBox, this.#hoverBox, this.#hoverLabel, this.#banner)
     root.append(style, layer)
   }
 
@@ -98,6 +101,15 @@ export class Overlay {
 
   hideSelected(): void {
     this.#selectedBox.style.display = 'none'
+  }
+
+  /** Outlines an annotation's element after the panel asked to show it. */
+  showFlash(box: Box): void {
+    place(this.#flashBox, box)
+  }
+
+  hideFlash(): void {
+    this.#flashBox.style.display = 'none'
   }
 
   setBanner(text: string | null, frozen = false): void {

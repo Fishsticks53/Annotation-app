@@ -3,6 +3,7 @@ import path from 'node:path'
 import { argv, cwd, exit, stderr, stdout } from 'node:process'
 import { HELPER_HOST, HELPER_VERSION } from './constants.ts'
 import { PairingManager } from './pairing.ts'
+import { QueueStore, type Annotation, type AnnotationStatus } from './queue.ts'
 import { HelperStartError, formatCode, startHelper } from './server.ts'
 import { isProcessAlive, readStateJson, readStateText, type HelperInfo } from './state.ts'
 
@@ -12,14 +13,15 @@ const COMMANDS: Record<string, { summary: string; milestone: number }> = {
   dev: { summary: 'Start the helper on 127.0.0.1', milestone: 2 },
   pair: { summary: 'Print a new pairing code from the running helper', milestone: 2 },
   unpair: { summary: 'Revoke the extension token', milestone: 2 },
-  list: { summary: 'List annotations, newest first', milestone: 6 },
+  list: { summary: 'List annotations, newest first (--status <status>, --json)', milestone: 6 },
   next: { summary: 'Claim the oldest open annotation and print it', milestone: 7 },
   show: { summary: 'Print one annotation without claiming it', milestone: 7 },
   done: { summary: 'Close an annotation as done', milestone: 7 },
   fail: { summary: 'Close an annotation as failed', milestone: 7 },
   watch: { summary: 'Print new annotations as JSON lines', milestone: 7 },
 }
-const IMPLEMENTED = new Set(['dev', 'pair', 'unpair'])
+const IMPLEMENTED = new Set(['dev', 'pair', 'unpair', 'list'])
+const STATUSES = ['draft', 'open', 'in_progress', 'done', 'failed']
 
 class CliError extends Error {}
 
@@ -32,16 +34,28 @@ function printHelp(): void {
   )
 }
 
-/** Reads `--root <dir>` or `--root=<dir>`; anything else is an error. */
-function parseRoot(args: string[]): string {
-  let root = cwd()
+interface Options {
+  root: string
+  status: string | null
+  json: boolean
+}
+
+/** Reads `--root <dir>`, and for `list` also `--status <status>` and `--json`. Anything else is an error. */
+function parseOptions(args: string[], allowed: { list: boolean }): Options {
+  const options: Options = { root: cwd(), status: null, json: false }
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
-    if (arg === '--root' && args[i + 1]) root = args[++i]!
-    else if (arg.startsWith('--root=')) root = arg.slice('--root='.length)
+    if (arg === '--root' && args[i + 1]) options.root = args[++i]!
+    else if (arg.startsWith('--root=')) options.root = arg.slice('--root='.length)
+    else if (allowed.list && arg === '--status' && args[i + 1]) options.status = args[++i]!
+    else if (allowed.list && arg.startsWith('--status=')) options.status = arg.slice('--status='.length)
+    else if (allowed.list && arg === '--json') options.json = true
     else throw new CliError(`unknown option "${arg}"`)
   }
-  return path.resolve(root)
+  if (options.status !== null && !STATUSES.includes(options.status)) {
+    throw new CliError(`--status must be one of ${STATUSES.join(', ')}`)
+  }
+  return { ...options, root: path.resolve(options.root) }
 }
 
 async function dev(root: string): Promise<void> {
@@ -72,7 +86,11 @@ async function dev(root: string): Promise<void> {
 }
 
 /** Calls the running helper's /cli endpoint, or returns null when no helper is running for this project. */
-async function callHelper(root: string, method: string): Promise<{ status: number; body: Record<string, unknown> } | null> {
+async function callHelper(
+  root: string,
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<{ status: number; body: Record<string, unknown> } | null> {
   const info = await readStateJson<HelperInfo>(root, 'helper.json')
   const token = await readStateText(root, 'cli-token')
   if (!info || !token || !isProcessAlive(info.pid)) return null
@@ -81,7 +99,7 @@ async function callHelper(root: string, method: string): Promise<{ status: numbe
     response = await fetch(`http://${HELPER_HOST}:${info.port}/cli`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ method }),
+      body: JSON.stringify({ ...params, method }),
       signal: AbortSignal.timeout(5000),
     })
   } catch {
@@ -111,6 +129,40 @@ async function unpair(root: string): Promise<void> {
   stdout.write(wasPaired ? 'Pairing revoked.\n' : 'No extension was paired.\n')
 }
 
+/**
+ * Lists annotations, newest first. Asks the running helper when there is one,
+ * so a lapsed lease is returned to open on disk; otherwise reads the files.
+ */
+async function list(options: Options): Promise<void> {
+  const params = options.status ? { status: options.status } : {}
+  const reply = await callHelper(options.root, 'list', params)
+  let annotations: Annotation[]
+  let skipped = 0
+  if (reply && reply.status === 200) {
+    ;({ annotations, skipped } = reply.body.result as { annotations: Annotation[]; skipped: number })
+  } else if (reply && reply.status !== 404 && reply.status !== 400) {
+    throw new CliError(String(reply.body.error ?? `helper answered ${reply.status}`))
+  } else {
+    const store = new QueueStore(options.root, { readOnly: true })
+    ;({ annotations, skipped } = await store.list(options.status ? { status: options.status as AnnotationStatus } : {}))
+  }
+  if (options.json) {
+    stdout.write(`${JSON.stringify(annotations, null, 2)}\n`)
+  } else if (annotations.length === 0) {
+    stdout.write(options.status ? `No ${options.status.replace('_', ' ')} annotations.\n` : 'No annotations yet.\n')
+  } else {
+    for (const a of annotations) stdout.write(`${formatLine(a)}\n`)
+  }
+  if (skipped > 0) stderr.write(`annotate: skipped ${skipped} unreadable file(s) in .annotate/annotations\n`)
+}
+
+function formatLine(a: Annotation): string {
+  const target = a.targets[0]
+  const where = target?.source ? `${target.source.file}:${target.source.line}` : (target ? `<${target.tag}>` : '')
+  const text = a.request.text.replace(/\s+/g, ' ')
+  return `${a.id}  ${a.status.replace('_', ' ').padEnd(11)}  ${a.page.route}  ${where}  ${text.length > 70 ? `${text.slice(0, 69)}…` : text}`
+}
+
 async function main(): Promise<void> {
   const [command, ...rest] = argv.slice(2)
   if (!command || command === 'help' || command === '--help' || command === '-h') return printHelp()
@@ -120,10 +172,11 @@ async function main(): Promise<void> {
     stderr.write(`annotate ${command}: not implemented yet (planned for milestone ${COMMANDS[command]!.milestone})\n`)
     exit(2)
   }
-  const root = parseRoot(rest)
-  if (command === 'dev') return dev(root)
-  if (command === 'pair') return pair(root)
-  return unpair(root)
+  const options = parseOptions(rest, { list: command === 'list' })
+  if (command === 'dev') return dev(options.root)
+  if (command === 'pair') return pair(options.root)
+  if (command === 'list') return list(options)
+  return unpair(options.root)
 }
 
 main().catch((error: unknown) => {

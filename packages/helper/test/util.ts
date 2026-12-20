@@ -56,14 +56,20 @@ export class RpcClient {
   socket: WebSocket
   #nextId = 1
   #pending = new Map<number, (reply: RpcReply) => void>()
+  /** Notifications the helper sent (messages without an id), oldest first. */
+  notifications: Array<{ method: string; params: any }> = []
   closed: Promise<{ code: number; reason: string }>
 
   constructor(socket: WebSocket) {
     this.socket = socket
     socket.on('message', (data) => {
-      const message = JSON.parse(data.toString()) as RpcReply & { id: number }
-      this.#pending.get(message.id)?.(message)
-      this.#pending.delete(message.id)
+      const message = JSON.parse(data.toString()) as RpcReply & { id?: number; method?: string; params?: unknown }
+      if (message.id === undefined && typeof message.method === 'string') {
+        this.notifications.push({ method: message.method, params: message.params })
+        return
+      }
+      this.#pending.get(message.id!)?.(message)
+      this.#pending.delete(message.id!)
     })
     this.closed = new Promise((resolve) => socket.once('close', (code, reason) => resolve({ code, reason: reason.toString() })))
   }
