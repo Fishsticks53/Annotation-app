@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { isHostTag, stampJsx } from '../src/stamp.ts'
+import { findHostElements, isHostTag, stampJsx } from '../src/stamp.ts'
 
 const ATTR = 'data-ann-loc'
 
@@ -158,5 +158,45 @@ describe('isHostTag', () => {
   test('treats lowercase names as host tags', () => {
     for (const name of ['div', 'svg', 'my-widget', 'foreignObject']) assert.equal(isHostTag(name), true, name)
     for (const name of ['Button', 'Fragment', '_x', '$x', 'this']) assert.equal(isHostTag(name), false, name)
+  })
+})
+
+describe('findHostElements', () => {
+  const find = (code: string, filename = '/project/src/App.tsx') => findHostElements(code, { filename, attribute: ATTR })
+
+  test('lists the same locations stampJsx writes, with tag names', () => {
+    const code = 'export function Card() {\n  return <section>\n    <h2>Title</h2>\n  </section>\n}\n'
+    const elements = find(code)
+    assert.ok(elements)
+    assert.deepEqual(
+      elements.map((e) => `${e.tag}@${e.line}:${e.column}`),
+      ['section@2:10', 'h2@3:5'],
+    )
+    assert.deepEqual(locs(stamp(code)?.code), ['src/App.tsx:2:10', 'src/App.tsx:3:5'])
+  })
+
+  test('names the innermost PascalCase function, variable or class around each element', () => {
+    const code = [
+      'export function Page() {',
+      '  const renderItem = (x) => <li>{x}</li>',
+      '  return <ul>{items.map(renderItem)}</ul>',
+      '}',
+      'export const Button = forwardRef(function Inner(props, ref) {',
+      '  return <button ref={ref} />',
+      '})',
+      'class Legacy extends Component { render() { return <div /> } }',
+      'const tree = <p />',
+    ].join('\n')
+    const elements = find(code)
+    assert.ok(elements)
+    assert.deepEqual(
+      elements.map((e) => [e.tag, e.component]),
+      [['li', 'Page'], ['ul', 'Page'], ['button', 'Button'], ['div', 'Legacy'], ['p', null]],
+    )
+  })
+
+  test('skips elements that already carry the attribute and returns null when the file does not parse', () => {
+    assert.deepEqual(find(`const A = () => <div ${ATTR}="x" />`), [])
+    assert.equal(find('const A = () => <div'), null)
   })
 })

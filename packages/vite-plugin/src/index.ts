@@ -3,7 +3,7 @@ import { createFilter, normalizePath, type FilterPattern, type Plugin } from 'vi
 import { altClickLoggerSource } from './client.ts'
 import { stampJsx } from './stamp.ts'
 
-export { isHostTag, stampJsx, type StampOptions, type StampResult } from './stamp.ts'
+export { findHostElements, isHostTag, stampJsx, type HostElement, type StampOptions, type StampResult } from './stamp.ts'
 
 export interface AnnotatePluginOptions {
   /** Attribute written on host elements. Defaults to `data-ann-loc`. */

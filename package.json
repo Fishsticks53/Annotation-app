@@ -8,10 +8,11 @@
   },
   "scripts": {
     "dev": "pnpm --filter \"@annotate/demo^...\" build && pnpm --filter @annotate/demo dev",
+    "helper": "pnpm --filter \"@annotate/helper...\" build && pnpm --filter @annotate/demo helper",
     "build": "pnpm -r build",
-    "typecheck": "pnpm --filter @annotate/vite-plugin build && pnpm -r typecheck",
+    "typecheck": "pnpm --filter \"@annotate/helper...\" build && pnpm -r typecheck",
     "lint": "oxlint",
-    "test": "pnpm --filter @annotate/vite-plugin build && pnpm -r --if-present test && pnpm --filter @annotate/demo check:stamps"
+    "test": "pnpm --filter \"@annotate/helper...\" build && pnpm -r --if-present test && pnpm --filter @annotate/demo check:stamps"
   },
   "devDependencies": {
     "oxlint": "^1.98.0",

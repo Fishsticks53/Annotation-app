@@ -1,0 +1,191 @@
+// Talks to the local helper. Kept free of chrome.* APIs so it can be tested
+// in Node against a real helper.
+
+/** Ports the helper may use (spec: Communication and security). */
+export const HELPER_PORTS: readonly number[] = Array.from({ length: 10 }, (_, i) => 5750 + i)
+export const HELPER_HOST = '127.0.0.1'
+
+/** Close code the helper sends when the pairing is revoked or the token is refused. */
+export const CLOSE_UNPAIRED = 4001
+
+/** JSON-RPC error codes the helper uses. Mirrors RpcErrorCode in @annotate/helper. */
+export const RpcErrorCode = {
+  Unauthorized: -32001,
+  PairingFailed: -32002,
+  ResolveFailed: -32010,
+} as const
+
+export interface HelperHealth {
+  port: number
+  projectId: string
+  projectName: string
+  paired: boolean
+  version: string
+}
+
+/** What the helper's `resolve` returns. */
+export interface ResolvedLocation {
+  file: string
+  line: number
+  column: number
+  tag: string
+  component: string | null
+  grade: 'exact' | 'likely' | 'guess'
+  usage: { file: string; line: number; grade: string } | null
+  fileHash: string
+}
+
+export class RpcError extends Error {
+  readonly code: number
+  readonly data: unknown
+  constructor(code: number, message: string, data?: unknown) {
+    super(message)
+    this.name = 'RpcError'
+    this.code = code
+    this.data = data
+  }
+
+  get reason(): string | undefined {
+    const data = this.data as { reason?: unknown } | undefined
+    return typeof data?.reason === 'string' ? data.reason : undefined
+  }
+}
+
+/** Asks every helper port for /health at once and returns the helpers that answer. */
+export async function discoverHelpers(
+  options: { ports?: readonly number[]; fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<HelperHealth[]> {
+  const fetchFn = options.fetch ?? fetch
+  const ports = options.ports ?? HELPER_PORTS
+  const found = await Promise.all(
+    ports.map(async (port): Promise<HelperHealth | null> => {
+      try {
+        const response = await fetchFn(`http://${HELPER_HOST}:${port}/health`, {
+          signal: AbortSignal.timeout(options.timeoutMs ?? 800),
+          cache: 'no-store',
+        })
+        if (!response.ok) return null
+        return parseHealth(port, await response.json())
+      } catch {
+        return null
+      }
+    }),
+  )
+  return found.filter((health): health is HelperHealth => health !== null)
+}
+
+function parseHealth(port: number, body: unknown): HelperHealth | null {
+  if (typeof body !== 'object' || body === null) return null
+  const value = body as Record<string, unknown>
+  if (
+    value.name !== 'annotate-helper' ||
+    typeof value.projectId !== 'string' ||
+    typeof value.projectName !== 'string' ||
+    typeof value.paired !== 'boolean' ||
+    typeof value.version !== 'string'
+  ) {
+    return null
+  }
+  return {
+    port,
+    projectId: value.projectId,
+    projectName: value.projectName.slice(0, 200),
+    paired: value.paired,
+    version: value.version,
+  }
+}
+
+export type SocketFactory = (url: string) => WebSocket
+
+interface Pending {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+/** One JSON-RPC 2.0 connection to the helper's /rpc WebSocket. */
+export class HelperConnection {
+  readonly port: number
+  #socket: WebSocket
+  #nextId = 1
+  #pending = new Map<number, Pending>()
+  #closeListeners: Array<(code: number, reason: string) => void> = []
+
+  private constructor(port: number, socket: WebSocket) {
+    this.port = port
+    this.#socket = socket
+    socket.addEventListener('message', (event) => this.#onMessage(event.data))
+    socket.addEventListener('close', (event) => {
+      for (const pending of this.#pending.values()) {
+        clearTimeout(pending.timer)
+        pending.reject(new Error('Connection to the helper closed'))
+      }
+      this.#pending.clear()
+      for (const listener of this.#closeListeners) listener(event.code, event.reason)
+    })
+  }
+
+  static open(port: number, options: { socketFactory?: SocketFactory; timeoutMs?: number } = {}): Promise<HelperConnection> {
+    const url = `ws://${HELPER_HOST}:${port}/rpc`
+    const socket = options.socketFactory ? options.socketFactory(url) : new WebSocket(url)
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        socket.close()
+        reject(new Error(`The helper on port ${port} did not answer`))
+      }, options.timeoutMs ?? 3000)
+      socket.addEventListener('open', () => {
+        clearTimeout(timer)
+        resolve(new HelperConnection(port, socket))
+      })
+      socket.addEventListener('error', () => {
+        clearTimeout(timer)
+        reject(new Error(`Could not connect to the helper on port ${port}`))
+      })
+    })
+  }
+
+  get isOpen(): boolean {
+    return this.#socket.readyState === WebSocket.OPEN
+  }
+
+  onClose(listener: (code: number, reason: string) => void): void {
+    this.#closeListeners.push(listener)
+  }
+
+  call<T>(method: string, params?: unknown, timeoutMs = 5000): Promise<T> {
+    const id = this.#nextId++
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id)
+        reject(new Error(`The helper did not answer ${method} in time`))
+      }, timeoutMs)
+      this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer })
+      this.#socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }))
+    })
+  }
+
+  close(): void {
+    this.#socket.close()
+  }
+
+  #onMessage(data: unknown): void {
+    if (typeof data !== 'string') return
+    let message: { id?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } }
+    try {
+      message = JSON.parse(data)
+    } catch {
+      return
+    }
+    if (typeof message.id !== 'number') return
+    const pending = this.#pending.get(message.id)
+    if (!pending) return
+    this.#pending.delete(message.id)
+    clearTimeout(pending.timer)
+    if (message.error) {
+      const { code, message: text, data: errorData } = message.error
+      pending.reject(new RpcError(typeof code === 'number' ? code : -32603, String(text ?? 'Helper error'), errorData))
+    } else {
+      pending.resolve(message.result)
+    }
+  }
+}

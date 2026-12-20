@@ -9,7 +9,8 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
     "preview": "vite preview",
-    "check:stamps": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-stamps.ts"
+    "check:stamps": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/check-stamps.ts",
+    "helper": "annotate dev"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",
@@ -19,6 +20,7 @@
     "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
+    "@annotate/helper": "workspace:*",
     "@annotate/vite-plugin": "workspace:*",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.12",
