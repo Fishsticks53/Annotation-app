@@ -6,6 +6,7 @@ import type { Duplex } from 'node:stream'
 import path from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { HELPER_HOST, HELPER_NAME, HELPER_PORT_RANGE, HELPER_VERSION } from './constants.ts'
+import { EditError, EditManager } from './edits.ts'
 import { PairingManager } from './pairing.ts'
 import { relativizePaths } from './paths.ts'
 import { ResolveError, resolveStamp } from './resolve.ts'
@@ -98,6 +99,7 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
   const pairing = new PairingManager(realRoot, { now: options.now })
   await pairing.load()
 
+  const edits = new EditManager(realRoot, { now: options.now })
   const cliToken = randomBytes(32).toString('base64url')
   const connections = new Set<Connection>()
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES })
@@ -159,6 +161,24 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
           }
           throw error
         }
+      case 'applyEdit':
+        try {
+          const result = await edits.apply(request.params)
+          log(`Edited ${result.file}:${result.line} in ${result.ms} ms`)
+          return result
+        } catch (error) {
+          throw editRpcError(error)
+        }
+      case 'undo':
+        try {
+          const result = await edits.undo()
+          log(`Undid the last edit in ${result.file}:${result.line}`)
+          return result
+        } catch (error) {
+          throw editRpcError(error)
+        }
+      case 'canUndo':
+        return { canUndo: await edits.canUndo() }
       case 'relativize': {
         const paths = typeof request.params === 'object' && request.params !== null ? (request.params as { paths?: unknown }).paths : undefined
         try {
@@ -337,6 +357,11 @@ export class HelperStartError extends Error {
 
 export function formatCode(code: string): string {
   return `${code.slice(0, 3)} ${code.slice(3)}`
+}
+
+function editRpcError(error: unknown): unknown {
+  if (error instanceof EditError) return new RpcError(RpcErrorCode.EditFailed, error.message, { reason: error.code })
+  return error
 }
 
 function pairingFailureMessage(reason: string): string {

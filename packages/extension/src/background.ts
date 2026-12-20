@@ -9,7 +9,9 @@ import {
   RpcError,
   RpcErrorCode,
   discoverHelpers,
+  type EditResult,
   type ResolvedLocation,
+  type UndoResult,
 } from './helper-client.ts'
 import { gradeFor } from './content/layers.ts'
 import {
@@ -18,6 +20,8 @@ import {
   type ConnectionStatus,
   type ContentCommand,
   type ContentMessage,
+  type EditOutcome,
+  type LastEdit,
   type PageState,
   type PanelRequestMessage,
   type PickedElement,
@@ -98,6 +102,7 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
           await resolveSelection(message.tabId, selection.element, selection.pickedAt, {
             styles: selection.styles,
             stylesError: selection.stylesError,
+            lastEdit: selection.lastEdit,
           })
         }
         return reply({ ok: true })
@@ -105,6 +110,16 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
       case 'refresh-styles':
         // The content script answers with a "styles" message.
         await commandTab(message.tabId, { type: 'read-styles' })
+        return reply({ ok: true })
+      case 'apply-edit':
+        return reply({ ok: true, result: await applyEdit(message.tabId, message.change) })
+      case 'undo':
+        return reply({ ok: true, result: await undoEdit(message.tabId) })
+      case 'preview':
+        await commandTab(
+          message.tabId,
+          message.preview ? { type: 'preview', preview: message.preview } : { type: 'end-preview', restore: true },
+        )
         return reply({ ok: true })
     }
   } catch (error) {
@@ -244,7 +259,7 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
     }
     case 'picked': {
       const element = sanitizePicked(raw.element)
-      if (element) await resolveSelection(tabId, element, Date.now(), await checkedStyles(raw.styles, raw.stylesError))
+      if (element) await resolveSelection(tabId, element, Date.now(), { ...(await checkedStyles(raw.styles, raw.stylesError)), lastEdit: null })
       return
     }
     case 'styles': {
@@ -282,9 +297,9 @@ async function resolveSelection(
   tabId: number,
   element: PickedElement,
   pickedAt: number,
-  styles: Pick<Selection, 'styles' | 'stylesError'>,
+  kept: Pick<Selection, 'styles' | 'stylesError' | 'lastEdit'>,
 ): Promise<void> {
-  const base = { element, pickedAt, location: null, error: null, resolving: false, ...styles }
+  const base = { element, pickedAt, location: null, error: null, resolving: false, ...kept }
   if (!element.stamp) {
     await writeTab(tabId, {
       ...(await readTab(tabId)),
@@ -306,6 +321,83 @@ async function resolveSelection(
   const current = await readTab(tabId)
   if (current.selection?.pickedAt !== pickedAt) return // a newer pick replaced this one
   await writeTab(tabId, { ...current, selection: { ...current.selection, ...update, resolving: false } })
+}
+
+// --- manual edits ---------------------------------------------------------
+
+/**
+ * Saves a drafted change to the selected element's source through the
+ * helper, which checks it again against the file on disk. A refusal comes
+ * back as an outcome with the helper's reason, so the panel can show it.
+ */
+async function applyEdit(tabId: number, change: unknown): Promise<EditOutcome> {
+  const selection = (await readTab(tabId)).selection
+  const location = selection?.location
+  if (!selection || !location) return refused('no-selection', 'Pick an element first.')
+  if (!selection.element.ownStamp || location.grade !== 'exact' || !selection.element.stamp) {
+    return refused('not-exact', 'This element has no source stamp of its own, so it cannot be edited by hand. Its nearest stamped ancestor is a different element.')
+  }
+  let result: EditResult
+  try {
+    const live = await ensureConnection()
+    result = await live.call<EditResult>(
+      'applyEdit',
+      { stamp: selection.element.stamp, fileHash: location.fileHash, tag: location.tag, change },
+      10_000,
+    )
+  } catch (error) {
+    return failure(error)
+  }
+  // The file is written: keep the previewed look until the hot reload replaces it.
+  await commandTab(tabId, { type: 'end-preview', restore: false }).catch(() => {})
+  const edit: LastEdit = { kind: 'saved', file: result.file, line: result.line, before: result.before, after: result.after, ms: result.ms }
+  await refreshAfterEdit(tabId, selection.pickedAt, edit)
+  return { ok: true, edit }
+}
+
+/** Undoes the newest edit the helper wrote, in whichever file it was. */
+async function undoEdit(tabId: number): Promise<EditOutcome> {
+  let result: UndoResult
+  try {
+    const live = await ensureConnection()
+    result = await live.call<UndoResult>('undo', undefined, 10_000)
+  } catch (error) {
+    return failure(error)
+  }
+  await commandTab(tabId, { type: 'end-preview', restore: true }).catch(() => {})
+  const edit: LastEdit = { kind: 'undone', file: result.file, line: result.line, before: result.before, after: result.after, ms: null }
+  const selection = (await readTab(tabId)).selection
+  if (selection) await refreshAfterEdit(tabId, selection.pickedAt, edit)
+  return { ok: true, edit }
+}
+
+/**
+ * Resolves the selected element again, so the panel shows the className as it
+ * is now in the file. The old location stays on screen until the answer comes.
+ */
+async function refreshAfterEdit(tabId: number, pickedAt: number, edit: LastEdit): Promise<void> {
+  const selection = (await readTab(tabId)).selection
+  if (!selection || selection.pickedAt !== pickedAt || !selection.element.stamp) return
+  let update: Partial<Selection> = { lastEdit: edit }
+  try {
+    const live = await ensureConnection()
+    const found = await live.call<ResolvedLocation>('resolve', { stamp: selection.element.stamp })
+    update = { ...update, location: { ...found, grade: gradeFor(selection.element.ownStamp, found.grade) }, error: null }
+  } catch (error) {
+    update = { ...update, location: null, error: error instanceof Error ? error.message : String(error) }
+  }
+  const current = await readTab(tabId)
+  if (current.selection?.pickedAt !== pickedAt) return
+  await writeTab(tabId, { ...current, selection: { ...current.selection, ...update } })
+}
+
+function refused(reason: string, message: string): EditOutcome {
+  return { ok: false, reason, message }
+}
+
+function failure(error: unknown): EditOutcome {
+  if (error instanceof RpcError) return refused(error.reason ?? 'error', error.message)
+  return refused('error', error instanceof Error ? error.message : String(error))
 }
 
 /**

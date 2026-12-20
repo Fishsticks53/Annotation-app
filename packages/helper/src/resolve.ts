@@ -2,6 +2,7 @@ import { DEFAULT_ATTRIBUTE, findHostElements } from '@annotate/vite-plugin'
 import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { analyzeElement, elementAt, offsetAt, type ClassAttrInfo, type TextInfo } from './jsx-edit.ts'
 import { isNotFound } from './state.ts'
 
 /** What `resolve` returns for a stamp the helper could verify. */
@@ -18,6 +19,25 @@ export interface ResolvedLocation {
   /** Where the component is used. Comes from the owner stack in milestone 8. */
   usage: null
   /** SHA-256 of the file when it was resolved, so later writes can detect drift. */
+  fileHash: string
+  /** The element's className as written, and which classes manual mode can change. */
+  classAttr: ClassAttrInfo
+  /** The element's text, when it is a plain JSX text child that can be edited. */
+  text: TextInfo
+}
+
+/** A stamp checked against the file on disk, with what an edit needs. */
+export interface LocatedStamp {
+  realFile: string
+  /** Project-relative path with forward slashes. */
+  file: string
+  line: number
+  column: number
+  tag: string
+  component: string | null
+  code: string
+  /** UTF-16 offset of the opening tag's `<`. */
+  offset: number
   fileHash: string
 }
 
@@ -67,9 +87,64 @@ export async function resolveStamp(
   stamp: unknown,
   options: { attribute?: string } = {},
 ): Promise<ResolvedLocation> {
-  const { file, line, column } = parseStamp(stamp)
-  checkRelativePath(file)
+  const located = await locateStamp(realRoot, stamp, options)
+  const element = elementAt(located.code, located.realFile, located.offset)
+  if (!element) throw new ResolveError('parse-error', `${located.file} does not parse`)
+  const { classAttr, text } = analyzeElement(located.code, element)
+  return {
+    file: located.file,
+    line: located.line,
+    column: located.column,
+    tag: located.tag,
+    component: located.component,
+    grade: 'exact',
+    usage: null,
+    fileHash: located.fileHash,
+    classAttr,
+    text,
+  }
+}
 
+/** Does the checks `resolveStamp` describes and returns the file's content with the element's offset. */
+export async function locateStamp(
+  realRoot: string,
+  stamp: unknown,
+  options: { attribute?: string } = {},
+): Promise<LocatedStamp> {
+  const { file, line, column } = parseStamp(stamp)
+  const { realFile, file: relativePosix } = await checkProjectFile(realRoot, file)
+
+  const code = await readFile(realFile, 'utf8')
+  const elements = findHostElements(code, { filename: realFile, attribute: options.attribute ?? DEFAULT_ATTRIBUTE })
+  if (!elements) throw new ResolveError('parse-error', `${file} does not parse`)
+  const element = elements.find((e) => e.line === line && e.column === column)
+  if (!element) {
+    throw new ResolveError(
+      'stale',
+      `No element starts at ${file}:${line}:${column}. The file may have changed since the page loaded.`,
+    )
+  }
+
+  return {
+    realFile,
+    file: relativePosix,
+    line,
+    column,
+    tag: element.tag,
+    component: element.component,
+    code,
+    offset: offsetAt(code, line, column),
+    fileHash: hashText(code),
+  }
+}
+
+/**
+ * Checks a project-relative path the way stamps are checked: inside the
+ * project after symlinks, a .tsx or .jsx file outside node_modules, at most
+ * 2 MB. Returns the real path and the path relative to the project.
+ */
+export async function checkProjectFile(realRoot: string, file: string): Promise<{ realFile: string; file: string }> {
+  checkRelativePath(file)
   let realFile: string
   try {
     realFile = await realpath(path.resolve(realRoot, file))
@@ -87,28 +162,11 @@ export async function resolveStamp(
   const info = await stat(realFile)
   if (!info.isFile()) throw new ResolveError('not-found', `${file} is not a file`)
   if (info.size > MAX_FILE_BYTES) throw new ResolveError('too-large', `${file} is larger than 2 MB`)
+  return { realFile, file: relativePosix }
+}
 
-  const code = await readFile(realFile, 'utf8')
-  const elements = findHostElements(code, { filename: realFile, attribute: options.attribute ?? DEFAULT_ATTRIBUTE })
-  if (!elements) throw new ResolveError('parse-error', `${file} does not parse`)
-  const element = elements.find((e) => e.line === line && e.column === column)
-  if (!element) {
-    throw new ResolveError(
-      'stale',
-      `No element starts at ${file}:${line}:${column}. The file may have changed since the page loaded.`,
-    )
-  }
-
-  return {
-    file: relativePosix,
-    line,
-    column,
-    tag: element.tag,
-    component: element.component,
-    grade: 'exact',
-    usage: null,
-    fileHash: createHash('sha256').update(code).digest('hex'),
-  }
+export function hashText(code: string): string {
+  return createHash('sha256').update(code).digest('hex')
 }
 
 function checkRelativePath(file: string): void {

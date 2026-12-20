@@ -111,7 +111,7 @@ describe('helper server', () => {
 
     const resolved = await client.call('resolve', { stamp: 'src/components/Card.tsx:5:5' })
     assert.deepEqual(
-      { ...resolved.result, fileHash: typeof resolved.result.fileHash },
+      { ...resolved.result, fileHash: typeof resolved.result.fileHash, classAttr: resolved.result.classAttr.kind, text: resolved.result.text.editable },
       {
         file: 'src/components/Card.tsx',
         line: 5,
@@ -121,6 +121,8 @@ describe('helper server', () => {
         grade: 'exact',
         usage: null,
         fileHash: 'string',
+        classAttr: 'call',
+        text: false,
       },
     )
 

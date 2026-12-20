@@ -5,3 +5,22 @@ export { resolveStamp, parseStamp, ResolveError, type ResolvedLocation } from '.
 export { startHelper, formatCode, HelperStartError, CLOSE_UNPAIRED, CLOSE_AUTH_TIMEOUT, type HelperOptions, type RunningHelper } from './server.ts'
 export { type ResolveErrorCode } from './resolve.ts'
 export { RpcErrorCode } from './rpc.ts'
+export { EditManager, EditError, changedRange, writeAtomic, type EditRequest, type EditResult, type UndoResult } from './edits.ts'
+export {
+  analyzeElement,
+  applyChange,
+  decodeJsxText,
+  encodeJsxText,
+  elementAt,
+  offsetAt,
+  CLASS_FUNCTIONS,
+  EditRefusal,
+  type ClassAttrInfo,
+  type ClassAttrKind,
+  type ClassOp,
+  type CheckedChange,
+  type EditChange,
+  type TextChange,
+  type TextInfo,
+} from './jsx-edit.ts'
+export { checkProjectFile, locateStamp, type LocatedStamp } from './resolve.ts'

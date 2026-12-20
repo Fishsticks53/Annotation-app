@@ -7,7 +7,8 @@
 // It is built as one classic script (see vite.config.ts), because Chrome does
 // not load content scripts as ES modules.
 
-import type { ContentCommand, ContentMessage, PageState, PickedElement } from '../messages.ts'
+import { previewClasses } from '../edit/model.ts'
+import type { ContentCommand, ContentMessage, EditPreview, PageState, PickedElement } from '../messages.ts'
 import { collapseLayers, hoverLabel, isTransparent, nextLayer, type Box, type LayerInfo } from './layers.ts'
 import { Overlay } from './overlay.ts'
 import { readStyles } from './provenance.ts'
@@ -40,6 +41,8 @@ function start(): void {
   let layerIndex = 0
   let selected: { element: Element; stamp: string | null; nth: number; pickId: number; states: string } | null = null
   let pickCount = 0
+  /** What a drafted edit changed on the page, so it can be put back. */
+  let previewed = new Map<Element, { className: string | null; text: { node: Text; value: string } | null }>()
   let frame = 0
   let stylesTimer: ReturnType<typeof setTimeout> | null = null
   // Watches the selected element's class and style attributes, and the <head> for CSS hot reloads.
@@ -68,6 +71,7 @@ function start(): void {
         setFrozen(!frozen)
         break
       case 'clear-selection':
+        endPreview(true)
         selected = null
         attributeObserver.disconnect()
         headObserver.disconnect()
@@ -75,6 +79,12 @@ function start(): void {
         break
       case 'read-styles':
         sendStyles()
+        break
+      case 'preview':
+        showPreview(message.preview)
+        break
+      case 'end-preview':
+        endPreview(message.restore === true)
         break
       case 'get-state':
         break
@@ -150,6 +160,7 @@ function start(): void {
   }
 
   function select(element: Element): void {
+    endPreview(true)
     const stamped = element.closest(`[${STAMP_ATTR}]`)
     const stamp = stamped?.getAttribute(STAMP_ATTR) ?? null
     const rect = element.getBoundingClientRect()
@@ -161,6 +172,7 @@ function start(): void {
       stampedTag: stamped && stamped !== element ? stamped.localName : null,
       width: rect.width,
       height: rect.height,
+      instances: stamped === element && stamp ? sameStamp(stamp).length : 0,
     }
     const ownStamp = element.getAttribute(STAMP_ATTR)
     const pickId = ++pickCount
@@ -208,6 +220,45 @@ function start(): void {
     }
     selected.states = stateKey(element)
     send({ type: 'styles', pickId: selected.pickId, ...stylesFor(element) })
+  }
+
+  // --- edit preview -------------------------------------------------------
+
+  /**
+   * Shows a drafted edit on the page only. Every element rendered from the same
+   * line gets it, because saving changes all of them. Nothing here is saved:
+   * the helper writes the file, and Vite's hot reload brings the real change.
+   */
+  function showPreview(preview: EditPreview): void {
+    const element = currentSelected()
+    if (!selected || !element) return
+    const targets = selected.stamp ? sameStamp(selected.stamp) : [element]
+    for (const target of targets) {
+      let original = previewed.get(target)
+      if (!original) {
+        original = { className: target.getAttribute('class'), text: plainTextNode(target) }
+        previewed.set(target, original)
+      }
+      const base = (original.className ?? '').split(/\s+/).filter(Boolean)
+      const next = previewClasses(base, Array.isArray(preview.ops) ? preview.ops : []).join(' ')
+      if (next !== (target.getAttribute('class') ?? '')) target.setAttribute('class', next)
+      if (original.text) {
+        const value = typeof preview.text === 'string' ? keepSpacing(original.text.value, preview.text) : original.text.value
+        if (original.text.node.nodeValue !== value) original.text.node.nodeValue = value
+      }
+    }
+  }
+
+  function endPreview(restore: boolean): void {
+    if (restore) {
+      for (const [target, original] of previewed) {
+        if (!target.isConnected) continue
+        if (original.className === null) target.removeAttribute('class')
+        else if (target.getAttribute('class') !== original.className) target.setAttribute('class', original.className)
+        if (original.text && original.text.node.nodeValue !== original.text.value) original.text.node.nodeValue = original.text.value
+      }
+    }
+    previewed = new Map()
   }
 
   // --- drawing ------------------------------------------------------------
@@ -399,6 +450,24 @@ function isStyleChange(record: MutationRecord): boolean {
 
 function toBox(rect: DOMRect): Box {
   return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+function sameStamp(stamp: string): Element[] {
+  return [...document.querySelectorAll(`[${STAMP_ATTR}="${CSS.escape(stamp)}"]`)]
+}
+
+/** The element's one text node with visible text, which is what a JSX text edit changes. */
+function plainTextNode(element: Element): { node: Text; value: string } | null {
+  const texts = [...element.childNodes].filter((node): node is Text => node.nodeType === Node.TEXT_NODE && !!node.nodeValue?.trim())
+  if (texts.length !== 1 || element.children.length > 0) return null
+  return { node: texts[0]!, value: texts[0]!.nodeValue ?? '' }
+}
+
+/** Swaps the visible text, keeping the whitespace around it. */
+function keepSpacing(original: string, text: string): string {
+  const start = original.length - original.trimStart().length
+  const end = original.trimEnd().length
+  return original.slice(0, start) + text + original.slice(end)
 }
 
 function sameStampIndex(element: Element, stamp: string): number {
