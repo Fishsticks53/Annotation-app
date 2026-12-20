@@ -4,6 +4,7 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { analyzeElement, elementAt, offsetAt, type ClassAttrInfo, type TextInfo } from './jsx-edit.ts'
 import { isNotFound } from './state.ts'
+import { findUsages, type SharedUse, type UsageSite } from './usage.ts'
 
 /** What `resolve` returns for a stamp the helper could verify. */
 export interface ResolvedLocation {
@@ -16,8 +17,13 @@ export interface ResolvedLocation {
   component: string | null
   /** v1 grades: exact, likely, guess. A verified stamp is always exact. */
   grade: 'exact'
-  /** Where the component is used. Comes from the owner stack in milestone 8. */
-  usage: null
+  /**
+   * Where the component is used. The page's owner stack supplies it, so
+   * `resolve` leaves it null and the `usage` call fills it in separately.
+   */
+  usage: UsageSite | null
+  /** Where the component this element is defined in is rendered across the project. Null from `resolveStamp`. */
+  sharedUse: SharedUse | null
   /** SHA-256 of the file when it was resolved, so later writes can detect drift. */
   fileHash: string
   /** The element's className as written, and which classes manual mode can change. */
@@ -99,10 +105,25 @@ export async function resolveStamp(
     component: located.component,
     grade: 'exact',
     usage: null,
+    sharedUse: null,
     fileHash: located.fileHash,
     classAttr,
     text,
   }
+}
+
+/**
+ * `resolveStamp`, plus where the element's component is rendered across the
+ * project, so the panel can say that an edit changes every use of it.
+ */
+export async function resolveWithSharedUse(
+  realRoot: string,
+  stamp: unknown,
+  options: { attribute?: string } = {},
+): Promise<ResolvedLocation> {
+  const location = await resolveStamp(realRoot, stamp, options)
+  if (!location.component) return location
+  return { ...location, sharedUse: await findUsages(realRoot, location.file, location.component) }
 }
 
 /** Does the checks `resolveStamp` describes and returns the file's content with the element's offset. */

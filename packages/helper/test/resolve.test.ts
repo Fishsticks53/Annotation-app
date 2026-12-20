@@ -40,6 +40,7 @@ describe('resolveStamp', () => {
       component: 'Card',
       grade: 'exact',
       usage: null,
+      sharedUse: null,
       fileHash: createHash('sha256').update(CARD_TSX).digest('hex'),
       classAttr: {
         kind: 'call',

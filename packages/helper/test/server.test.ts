@@ -120,6 +120,8 @@ describe('helper server', () => {
         component: 'Card',
         grade: 'exact',
         usage: null,
+        // Nothing renders Card in this project, so it is not shared.
+        sharedUse: { component: 'Card', count: 0, sites: [], truncated: false, partial: false },
         fileHash: 'string',
         classAttr: 'call',
         text: false,

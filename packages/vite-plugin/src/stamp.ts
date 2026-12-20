@@ -108,14 +108,14 @@ export function findHostElements(
   return found.map(({ start, ...element }) => ({ ...element, component: componentAt(scopes, start) }))
 }
 
-interface NamedRange {
+export interface NamedRange {
   name: string
   start: number
   end: number
 }
 
 /** The innermost range around `offset` whose name looks like a React component. */
-function componentAt(scopes: NamedRange[], offset: number): string | null {
+export function componentAt(scopes: NamedRange[], offset: number): string | null {
   let best: NamedRange | null = null
   for (const scope of scopes) {
     if (!/^[A-Z]/.test(scope.name) || offset < scope.start || offset >= scope.end) continue
@@ -137,7 +137,7 @@ function jsxAttributeValue(value: string): string {
   return /["&\r\n]/.test(value) ? `{${JSON.stringify(value)}}` : `"${value}"`
 }
 
-function computeLineStarts(code: string): number[] {
+export function computeLineStarts(code: string): number[] {
   const starts = [0]
   for (let i = 0; i < code.length; i++) {
     if (code.charCodeAt(i) === 10 /* \n */) starts.push(i + 1)
@@ -146,7 +146,7 @@ function computeLineStarts(code: string): number[] {
 }
 
 /** Converts a UTF-16 offset to a 1-based line and column. */
-function positionAt(lineStarts: number[], offset: number): { line: number; column: number } {
+export function positionAt(lineStarts: number[], offset: number): { line: number; column: number } {
   let low = 0
   let high = lineStarts.length - 1
   while (low < high) {

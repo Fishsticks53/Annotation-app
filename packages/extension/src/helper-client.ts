@@ -35,12 +35,36 @@ export interface ResolvedLocation {
   tag: string
   component: string | null
   grade: 'exact' | 'likely' | 'guess'
-  usage: { file: string; line: number; grade: string } | null
+  /** Null from `resolve`; the `usage` call supplies it. */
+  usage: UsageSite | null
+  /** Where the element's component is rendered across the project. More than one site means it is shared. */
+  sharedUse: SharedUse | null
   fileHash: string
   /** The className as written, and which classes manual mode can change. */
   classAttr: ClassAttrInfo
   /** The text, when it is a plain JSX text child. */
   text: TextInfo
+}
+
+/** A place a parent component is rendered, checked by the helper. Mirrors UsageSite in @annotate/helper. */
+export interface UsageSite {
+  file: string
+  line: number
+  column: number
+  /** The tag as written there, such as `Button`. */
+  name: string
+  /** The component that renders it. */
+  component: string | null
+  grade: 'likely' | 'guess'
+}
+
+/** Where a component is rendered across the project. Mirrors SharedUse in @annotate/helper. */
+export interface SharedUse {
+  component: string
+  count: number
+  sites: Array<{ file: string; line: number; column: number }>
+  truncated: boolean
+  partial: boolean
 }
 
 /** What the helper's applyEdit returns. */

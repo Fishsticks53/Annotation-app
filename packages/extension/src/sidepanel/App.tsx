@@ -10,7 +10,8 @@ import { useActiveTab, useWorker, type ActiveTab } from './useWorker.ts'
 
 // Side panel. Milestone 2 added pairing with the helper, milestone 3 the
 // picker and the selected element's source, milestone 4 the style panel,
-// milestone 5 manual class and text edits, milestone 6 the annotation queue.
+// milestone 5 manual class and text edits, milestone 6 the annotation queue,
+// milestone 8 the usage site and shared-component warnings.
 export function App() {
   const { status, tabStates, queue, request, rememberTab } = useWorker()
   const tab = useActiveTab()
@@ -319,17 +320,16 @@ function SelectionCard({
         <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1 text-xs">
           <dt className="text-zinc-500">Component</dt>
           <dd>{location.component ?? 'none (outside a component)'}</dd>
-          <dt className="text-zinc-500">File</dt>
-          <dd className="flex min-w-0 items-baseline gap-2">
-            <span className="min-w-0 break-all font-mono">{location.file}</span>
-          </dd>
-          <dt className="text-zinc-500">Line</dt>
-          <dd className="flex items-baseline gap-2 font-mono">
-            {location.line}:{location.column}
+          <dt className="text-zinc-500">Defined in</dt>
+          <dd className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+            <span className="min-w-0 break-all font-mono">
+              {location.file}:{location.line}:{location.column}
+            </span>
             <button type="button" className="text-zinc-500 underline hover:text-zinc-800" onClick={() => void copy()}>
               {copied ? 'Copied' : 'Copy file:line'}
             </button>
           </dd>
+          <UsageRows selection={selection} />
           {location.tag !== element.tag && (
             <>
               <dt className="text-zinc-500">Stamped tag</dt>
@@ -364,9 +364,84 @@ function SelectionCard({
   )
 }
 
+/** The usage site (where the component is rendered) and how widely the component is used, under the definition site. */
+function UsageRows({ selection }: { selection: Selection }) {
+  const { location, usage, owners } = selection
+  if (!location) return null
+  const site = usage?.chain[0] ?? null
+  const parents = usage?.chain.slice(1) ?? []
+  const shared = location.sharedUse && location.sharedUse.count > 1 ? location.sharedUse : null
+  return (
+    <>
+      <dt className="text-zinc-500">Used at</dt>
+      <dd className="flex min-w-0 flex-col gap-1">
+        {site ? (
+          <span className="flex flex-wrap items-baseline gap-x-2">
+            <span className="break-all font-mono">
+              {site.file}:{site.line}:{site.column}
+            </span>
+            <span className={`rounded-full px-2 py-0.5 text-[11px] ${GRADE_TONE[site.grade]}`}>{site.grade}</span>
+            <span className="text-zinc-500">
+              as &lt;{site.name}&gt;{site.component ? ` in ${site.component}` : ''}
+            </span>
+          </span>
+        ) : (
+          <span className="text-zinc-500">{usageNote(selection, owners, usage)}</span>
+        )}
+        {parents.length > 0 && (
+          <details className="text-zinc-500">
+            <summary className="cursor-pointer">Rendered inside {parents.length} more</summary>
+            <ul className="mt-1 flex flex-col gap-0.5">
+              {parents.map((p) => (
+                <li key={`${p.file}:${p.line}:${p.column}`} className="break-all font-mono">
+                  &lt;{p.name}&gt; {p.file}:{p.line}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </dd>
+      {shared && (
+        <>
+          <dt className="text-zinc-500">Shared</dt>
+          <dd className="flex flex-col gap-1">
+            <span>
+              {shared.component} is rendered in {shared.count}
+              {shared.truncated || shared.partial ? ' or more' : ''} places in your code
+            </span>
+            <details className="text-zinc-500">
+              <summary className="cursor-pointer">Show where</summary>
+              <ul className="mt-1 flex flex-col gap-0.5">
+                {shared.sites.map((s) => (
+                  <li key={`${s.file}:${s.line}:${s.column}`} className="break-all font-mono">
+                    {s.file}:{s.line}
+                  </li>
+                ))}
+                {shared.truncated && <li>and more</li>}
+              </ul>
+            </details>
+          </dd>
+        </>
+      )}
+    </>
+  )
+}
+
+function usageNote(selection: Selection, owners: Selection['owners'], usage: Selection['usage']): string {
+  if (usage?.error) return `Could not check: ${usage.error}`
+  if (usage) return owners && owners.length > 0 ? 'Not found in your files' : 'Not known: React reported no parent component for it'
+  if (owners) return 'Checking…'
+  return selection.location?.component ? 'Not known yet' : 'Not inside a component'
+}
+
 function gradeNote(grade: Grade, element: Selection['element']): string {
   if (grade === 'exact') return 'Exact: this element carries its own source stamp, checked against the file on disk.'
   if (grade === 'likely') {
+    if (element.stampVia === 'react') {
+      return `Likely: this element has no stamped ancestor in the page, so this is the nearest stamped element${
+        element.stampedTag ? ` <${element.stampedTag}>` : ''
+      } up the React tree. The element was rendered somewhere else in the page, as a portal or a library's popup does.`
+    }
     return `Likely: this element has no stamp of its own, so this is where your code renders the nearest stamped ancestor${
       element.stampedTag ? ` <${element.stampedTag}>` : ''
     }. The element itself comes from a library, a portal or raw HTML.`

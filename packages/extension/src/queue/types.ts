@@ -2,6 +2,7 @@
 // @annotate/helper (src/queue.ts); the extension keeps its own copy so its
 // build does not depend on the helper package.
 
+import type { OwnerCandidate } from '../content/owners.ts'
 import type { Anchor } from './anchors.ts'
 
 export type AnnotationStatus = 'draft' | 'open' | 'in_progress' | 'done' | 'failed'
@@ -35,6 +36,8 @@ export interface AddParams {
     tag: string
     text: string | null
     anchor: Anchor
+    /** Where each parent component was rendered, as the page reported it. The helper checks these. */
+    owners?: OwnerCandidate[]
     state: { pseudo: string[]; breakpoint: string | null; disabled: boolean }
     styles: PayloadStyle[]
     proposed: ProposedChange[]

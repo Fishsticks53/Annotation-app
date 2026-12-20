@@ -2,7 +2,7 @@
 
 Click an element in a running React + Vite + Tailwind app, see exactly which Tailwind class or CSS rule set each style, then either save a class edit straight to the source file (manual mode) or hand a precise request to any coding agent (agent mode).
 
-This repo is at **milestone 7**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, manual mode (static Tailwind class swaps and plain text edits written straight to the source file, with undo), the annotation queue that agent mode hands to your coding agent, and the CLI commands and skill file your agent uses to work through it.
+This repo is at **milestone 8**, the last of v1: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, manual mode (static Tailwind class swaps and plain text edits written straight to the source file, with undo), the annotation queue that agent mode hands to your coding agent, the CLI commands and skill file your agent uses to work through it, and the usage site and shared-component warning for elements inside components used in more than one place.
 
 ## What's here
 
@@ -10,8 +10,8 @@ This repo is at **milestone 7**: the demo app, the dev-only Vite plugin that tag
 | --- | --- | --- |
 | `apps/demo` | React 19 + Vite 8 + Tailwind v4 pricing page built from shadcn-style components (`cn()`, `cva` variants) | Working |
 | `packages/vite-plugin` | Dev-only Vite plugin that stamps host JSX with `data-ann-loc="file:line:col"` | Working (milestone 1) |
-| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair`, `list` and the `resolve`, `relativize`, `applyEdit`, `undo` and `queue.*` RPCs (milestones 2, 4, 5, 6); `init`, `next`, `show`, `done`, `fail` and `watch` plus the agent skill file (milestone 7) |
-| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5); the annotation queue, with an offline copy (milestone 6) |
+| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair`, `list` and the `resolve`, `relativize`, `applyEdit`, `undo` and `queue.*` RPCs (milestones 2, 4, 5, 6); `init`, `next`, `show`, `done`, `fail` and `watch` plus the agent skill file (milestone 7); the `usage` RPC and shared-component counts (milestone 8) |
+| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5); the annotation queue, with an offline copy (milestone 6); a main-world reader for React's owner stack, the usage site and the shared-component warning (milestone 8) |
 
 The demo deliberately mixes the class forms the tool has to handle: plain string literals, a template literal, `cn()` with conditionals, and `cva` variants.
 
@@ -46,7 +46,7 @@ React 19 no longer records where an element was written (`_debugSource` is gone)
 ```
 
 - The path is relative to the Vite root, with forward slashes on every OS. Line and column are 1-based.
-- Components (`<Button>`), member tags (`<motion.div>`) and fragments get no attribute; the host elements they render are stamped where those are written, for example `src/components/ui/button.tsx` for every `<Button>`. Showing the usage site comes in milestone 8.
+- Components (`<Button>`), member tags (`<motion.div>`) and fragments get no attribute; the host elements they render are stamped where those are written, for example `src/components/ui/button.tsx` for every `<Button>`. The panel shows the usage site too (milestone 8, below).
 - Files in `node_modules`, files outside the Vite root and files that fail to parse are left untouched.
 - It never writes to source files and never runs in `vite build`, so production output has no attributes.
 
@@ -108,7 +108,7 @@ The side panel then shows the element's tag and size, its component, file, line 
 
 - **exact**: the element carries its own stamp, and the helper checked it against the file on disk.
 - **likely**: the element has no stamp (it came from a library, a portal or raw HTML), so the panel shows where your code renders its nearest stamped ancestor.
-- An element with no stamp anywhere above it gets no location. Owner stacks (milestone 8) will fill some of these in.
+- An element with no stamped DOM ancestor gets the nearest stamp up the React tree instead (milestone 8), which covers portals. With neither, it gets no location.
 
 How it works: the content script runs in every `http://localhost` and `http://127.0.0.1` tab from `document_start`, so its listeners run before the page's. It draws in a closed shadow root on a manual popover, which keeps it above the page's own dialogs and out of reach of page CSS. What it reads from the page is only display data; the helper still checks every stamp before trusting it. Tabs opened before the extension was loaded get the script injected the first time you pick. The shortcuts can be changed at `chrome://extensions/shortcuts`.
 
@@ -221,6 +221,26 @@ The `annotate` command is now a small committed launcher (`packages/helper/bin/a
 
 Checked by `packages/helper/test/agent.test.ts` and `init.test.ts`: next, show, done and fail from the command line with and without a running helper (and the side panel's `queueChanged` events), the files-changed check against a real git repository, `watch`, the config edit on several config shapes, monorepo and plain-project `init`, and the skill file's format. Codex and Gemini CLI have not been run against it yet, and neither has a separate Claude Code session; the end-to-end loop was walked by hand on a copy of the demo with the commands the skill gives.
 
+## Usage sites and shared components (milestone 8)
+
+A `<button>` stamped in `button.tsx` is the definition site. The `<Button>` in `newsletter.tsx` that rendered it is the usage site. The side panel now shows both:
+
+- **Defined in**: the stamped file, line and column, graded as before.
+- **Used at**: where the component this element is defined in was rendered, with its own grade and the tag as written there (`as <Button> in Newsletter`). A **Rendered inside N more** list shows the parents above it.
+- **Shared**: when the component is rendered in more than one place in your code, with the list of places. Saving a manual edit to it then asks twice: "This edit changes every Button. It is rendered in 3 places in your code", and the second press saves to the component (the spec's v1 default; the scope picker that writes at the usage site instead is v1.x).
+
+How the usage site is found (spec: fallback chain step 3):
+
+1. A small script in the page's own world (`packages/extension/src/main-world`, loaded at `document_start` with `world: "MAIN"`) reads the React fiber on the picked element: the parent components (`_debugOwner`) and the stack React 19 captured where each one's element was created (`_debugStack`). The content script asks it with a DOM event and gets JSON back.
+2. The content script picks the first frame in your app's modules (same origin, under Vite's base, not `node_modules` or Vite's own modules), fetches that module from the dev server and maps the frame through its inline source map back to the `.tsx` file.
+3. The helper keeps a frame only if a component element really starts there in a project file (**likely**); a frame that is a line or so off keeps the nearest element with the component's name (**guess**). Anything the page made up is dropped. These sites are shown and sent to agents; they never choose which file manual mode writes.
+
+The shared count comes from the helper alone: it scans the project's `.jsx` and `.tsx` files (not `node_modules`, build output or dot folders) for elements of that component, in its own file and in files that import it by a relative path, `@/`, `~/` or `src/`, renamed or through a namespace import. Re-exports through an index file are not followed yet, so a component behind a barrel file can show a lower count. Results are cached per file until it changes.
+
+Library elements: an element with no stamp of its own still maps to its nearest stamped ancestor (graded **likely**), now also across a shadow root to its host, and through the React tree when a library portaled it elsewhere in the page. Annotations carry `source.usage` and `source.sharedUse`, and the skill tells agents to change a shared component only when the request means every use.
+
+Checked by `packages/helper/test/usage.test.ts` (counting, import matching, owner checks against forged paths, the `usage` RPC, annotations), `packages/extension/test/owners.test.ts` and `main-world.test.ts` (stack parsing, source maps, React-shaped fiber objects) and `demo-usage.test.ts`: on a copy of the demo under a real Vite dev server, every component element's jsxDEV call in the served module maps back to its exact tag, and the helper places it there. Not checked yet: real React fibers in a real Chrome, and Windows paths.
+
 ## Build order
 
 Source mapping comes first, because every later milestone depends on it.
@@ -235,4 +255,4 @@ Source mapping comes first, because every later milestone depends on it.
 | 5 | Manual class and text edits (done) |
 | 6 | Annotation queue (done) |
 | 7 | CLI and skill file (done) |
-| 8 | Owner-stack fallback |
+| 8 | Owner-stack fallback (done) |

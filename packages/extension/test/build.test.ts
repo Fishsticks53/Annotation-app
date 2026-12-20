@@ -36,9 +36,18 @@ describe('extension build', () => {
     assert.match(code, /data-ann-loc/)
   })
 
-  test('the content script runs at document_start on localhost pages only', async () => {
+  test('the main-world reader is a classic script too, and reads React fibers', async () => {
+    const code = await readFile(path.join(outDir, 'main-world.js'), 'utf8')
+    assert.doesNotMatch(code, /^\s*(import|export)\b/m)
+    assert.doesNotMatch(code, /import\(|import\.meta|chrome\./)
+    assert.match(code, /__reactFiber\$/)
+    assert.match(code, /annotate:probe/)
+  })
+
+  test('the content script and the main-world reader run at document_start on localhost pages only', async () => {
     const manifest = JSON.parse(await readFile(path.join(outDir, 'manifest.json'), 'utf8'))
     assert.deepEqual(manifest.content_scripts, [
+      { matches: ['http://localhost/*', 'http://127.0.0.1/*'], js: ['main-world.js'], run_at: 'document_start', world: 'MAIN' },
       { matches: ['http://localhost/*', 'http://127.0.0.1/*'], js: ['content.js'], run_at: 'document_start' },
     ])
     assert.deepEqual(Object.keys(manifest.commands).sort(), ['toggle-freeze', 'toggle-inspect'])

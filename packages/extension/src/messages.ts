@@ -3,7 +3,8 @@
 // - content script <-> service worker, over chrome.runtime / chrome.tabs messages
 
 import type { ClassOp, ElementChange } from './edit/model.ts'
-import type { HelperHealth, ResolvedLocation } from './helper-client.ts'
+import type { HelperHealth, ResolvedLocation, UsageSite } from './helper-client.ts'
+import type { OwnerCandidate } from './content/owners.ts'
 import type { Grade } from './content/layers.ts'
 import type { StyleReport } from './styles/report.ts'
 import type { Anchor, AnchorState } from './queue/anchors.ts'
@@ -34,6 +35,11 @@ export interface PickedElement {
   ownStamp: boolean
   /** Tag of the ancestor the stamp came from, when it is not the element's own. */
   stampedTag: string | null
+  /**
+   * Where the stamp was found: on the element, on a DOM ancestor, or up the
+   * React tree (an element a library portaled elsewhere in the DOM). Null when none.
+   */
+  stampVia: 'element' | 'ancestor' | 'react' | null
   width: number
   height: number
   /** How many elements on the page carry the same stamp (0 without an own stamp). Saving an edit changes all of them. */
@@ -63,6 +69,10 @@ export interface Selection {
   stylesError: string | null
   /** The last edit saved or undone while this element was selected. */
   lastEdit: LastEdit | null
+  /** Where each parent component was rendered, as the page reported it. Unchecked; sent to the helper to check. */
+  owners: OwnerCandidate[] | null
+  /** The owner frames the helper checked, nearest first. The first is the usage site. Null until asked. */
+  usage: { chain: UsageSite[]; error: string | null } | null
 }
 
 /** A saved or undone edit, for the panel to confirm. */
@@ -146,6 +156,8 @@ export type ContentMessage =
   | { type: 'page-ready' }
   | { type: 'page-state'; state: PageState }
   | { type: 'picked'; element: PickedElement; styles: StyleReport | null; stylesError: string | null }
+  /** Where the picked element's parent components were rendered, mapped to project files. Unchecked. */
+  | { type: 'owners'; pickId: number; owners: OwnerCandidate[] }
   /** The selected element's styles, read again after a hover change, resize, CSS hot reload or a request. */
   | { type: 'styles'; pickId: number; styles: StyleReport | null; stylesError: string | null }
   /** Whether each tracked annotation was found, sent whenever a result changes. */

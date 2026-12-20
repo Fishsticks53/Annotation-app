@@ -13,6 +13,7 @@ import { anchorFor, documentAdapter, locate, type Anchor, type AnchorState } fro
 import type { Described } from '../queue/payload.ts'
 import { collapseLayers, hoverLabel, isTransparent, nextLayer, type Box, type LayerInfo } from './layers.ts'
 import { Overlay } from './overlay.ts'
+import { closestStamped, mapOwners, sanitizeProbe, viteBase, type ProbeResult } from './owners.ts'
 import { readStyles } from './provenance.ts'
 
 const STAMP_ATTR = 'data-ann-loc'
@@ -183,15 +184,26 @@ function start(): void {
 
   function select(element: Element): void {
     endPreview(true)
-    const stamped = element.closest(`[${STAMP_ATTR}]`)
-    const stamp = stamped?.getAttribute(STAMP_ATTR) ?? null
+    const stamped = closestStamped(element, STAMP_ATTR)
+    let stamp = stamped?.getAttribute(STAMP_ATTR) ?? null
+    let stampedTag = stamped && stamped !== element ? stamped.localName : null
+    let stampVia: PickedElement['stampVia'] = stamped === element ? 'element' : stamped ? 'ancestor' : null
+    // React's view of the element: parent components for the usage site, and,
+    // when no DOM ancestor is stamped (a portal), the nearest stamp up the React tree.
+    const probed = probeMainWorld(element)
+    if (!stamped && probed?.stamp) {
+      stamp = probed.stamp
+      stampedTag = probed.stampTag
+      stampVia = 'react'
+    }
     const rect = element.getBoundingClientRect()
     const picked: PickedElement = {
       pickId: 0,
       tag: element.localName,
       stamp,
       ownStamp: stamped === element,
-      stampedTag: stamped && stamped !== element ? stamped.localName : null,
+      stampedTag,
+      stampVia,
       width: rect.width,
       height: rect.height,
       instances: stamped === element && stamp ? sameStamp(stamp).length : 0,
@@ -203,6 +215,28 @@ function start(): void {
     setInspecting(false)
     watchSelected(element)
     send({ type: 'picked', element: picked, ...stylesFor(element) })
+    void sendOwners(pickId, probed)
+  }
+
+  /** Maps the parent components' creation frames to project files and sends them for the helper to check. */
+  async function sendOwners(pickId: number, probed: ProbeResult | null): Promise<void> {
+    if (!probed || probed.owners.length === 0) {
+      // Not a React page, or React reported no parent: the panel says the usage site is not known.
+      send({ type: 'owners', pickId, owners: [] })
+      return
+    }
+    const origin = location.origin
+    const base = viteBase(
+      Array.from(document.querySelectorAll('script[src]'), (s) => s.getAttribute('src') ?? ''),
+      origin,
+    )
+    try {
+      const owners = await mapOwners(probed.owners, { origin, base, fetchText: fetchSameOrigin })
+      if (selected?.pickId === pickId) send({ type: 'owners', pickId, owners })
+    } catch (error) {
+      console.warn('[annotate] could not read the owner stack', error)
+      if (selected?.pickId === pickId) send({ type: 'owners', pickId, owners: [] })
+    }
   }
 
   // --- styles -------------------------------------------------------------
@@ -604,4 +638,31 @@ function paints(element: Element): boolean {
     if (node.nodeType === Node.TEXT_NODE && node.textContent?.trim()) return true
   }
   return false
+}
+
+/**
+ * Asks the main-world script (main-world/index.ts) about the element. The
+ * event round trip is synchronous. Null when the script is not there or the
+ * page is not a React app.
+ */
+function probeMainWorld(element: Element): ProbeResult | null {
+  let answer: unknown = null
+  const onResult = (event: Event) => {
+    answer = (event as CustomEvent).detail
+    event.stopImmediatePropagation()
+  }
+  element.addEventListener('annotate:probe-result', onResult)
+  try {
+    element.dispatchEvent(new CustomEvent('annotate:probe', { bubbles: true, composed: true }))
+  } finally {
+    element.removeEventListener('annotate:probe-result', onResult)
+  }
+  return sanitizeProbe(answer)
+}
+
+/** Reads a module from the page's own dev server. Other origins are never fetched. */
+async function fetchSameOrigin(url: string): Promise<string | null> {
+  if (new URL(url).origin !== location.origin) return null
+  const response = await fetch(url, { credentials: 'same-origin' })
+  return response.ok ? response.text() : null
 }
