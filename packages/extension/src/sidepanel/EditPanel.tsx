@@ -12,6 +12,7 @@ import {
   type ClassDraft,
 } from '../edit/model.ts'
 import type { ElementChange } from '../edit/model.ts'
+import { saveWarning } from '../edit/shared.ts'
 import type { EditOutcome, LastEdit, PanelRequest, SelectedLocation } from '../messages.ts'
 
 // Milestone 5: manual mode. Static classes and plain text are drafted here,
@@ -52,6 +53,7 @@ export function EditPanel({
   const [problem, setProblem] = useState<{ reason: string; message: string } | null>(null)
   const previewing = useRef(false)
 
+  const warning = saveWarning(location, instances)
   const change = useMemo(() => draftChange(draft, classAttr, text), [draft, classAttr, text])
   const drafted = new Set([...draft.added, ...Object.values(draft.changes).flatMap((c) => (c.kind === 'replace' ? [c.to] : []))])
   const fromElsewhere = pageOnlyClasses(pageClasses, classAttr).filter((name) => !drafted.has(name))
@@ -119,7 +121,7 @@ export function EditPanel({
 
   const save = async () => {
     if (!change) return
-    if (instances > 1 && !confirming) {
+    if (warning && !confirming) {
       setConfirming(true)
       return
     }
@@ -178,12 +180,7 @@ export function EditPanel({
 
       {lastEdit && <LastEditNote edit={lastEdit} />}
 
-      {instances > 1 && (
-        <p className="rounded-md bg-amber-50 px-2 py-1.5 text-xs text-amber-800">
-          This line renders {instances} elements on this page{location.component ? ` (in ${location.component})` : ''}. Saving changes
-          all of them.
-        </p>
-      )}
+      {warning && <p className="rounded-md bg-amber-50 px-2 py-1.5 text-xs text-amber-800">{warning.notice}</p>}
 
       <div className="flex flex-col gap-2">
         <h3 className="text-xs font-medium text-zinc-600">Classes</h3>
@@ -347,11 +344,7 @@ export function EditPanel({
         </div>
       )}
 
-      {confirming && (
-        <p className="text-xs text-amber-800">
-          Saving changes all {instances} elements rendered from {location.file}:{location.line}. Press Save again to go ahead.
-        </p>
-      )}
+      {confirming && warning && <p className="text-xs text-amber-800">{warning.confirm}</p>}
 
       <div className="flex gap-2">
         <button
@@ -360,7 +353,7 @@ export function EditPanel({
           disabled={!change || busy}
           onClick={() => void save()}
         >
-          {busy ? 'Saving…' : confirming ? `Save to all ${instances}` : 'Save to code'}
+          {busy ? 'Saving…' : confirming && warning ? warning.saveLabel : 'Save to code'}
         </button>
         <button
           type="button"

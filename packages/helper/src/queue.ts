@@ -3,7 +3,8 @@ import { mkdir, readFile, readdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { STATE_DIR } from './constants.ts'
 import { writeAtomic } from './edits.ts'
-import { ResolveError, resolveStamp, type ResolvedLocation } from './resolve.ts'
+import { ResolveError, resolveWithSharedUse } from './resolve.ts'
+import { parseOwnerCandidates, verifyOwners, type OwnerCandidate, type SharedUse, type UsageSite } from './usage.ts'
 import { isNotFound } from './state.ts'
 
 // The annotation queue (spec: Annotation queue and persistence). Each
@@ -65,7 +66,10 @@ export interface TargetSource {
   column: number
   grade: 'exact' | 'likely'
   component: string | null
-  usage: ResolvedLocation['usage']
+  /** Where the component is rendered, from the page's owner stack checked against the files. Null when unknown. */
+  usage: UsageSite | null
+  /** Where the component is rendered across the project. More than one site means it is shared. */
+  sharedUse: SharedUse | null
   classAttr: { kind: string; staticParts: string[]; dynamic: boolean }
 }
 
@@ -372,7 +376,7 @@ export class QueueStore {
     let sourceError: string | null = null
     if (target.anchor.stamp) {
       try {
-        const found = await resolveStamp(this.#realRoot, target.anchor.stamp)
+        const found = await resolveWithSharedUse(this.#realRoot, target.anchor.stamp)
         source = {
           file: found.file,
           line: found.line,
@@ -380,7 +384,8 @@ export class QueueStore {
           // A stamp from an ancestor places the nearest element your code renders, not the element itself.
           grade: target.anchor.own ? found.grade : 'likely',
           component: found.component,
-          usage: found.usage,
+          usage: (await verifyOwners(this.#realRoot, target.owners))[0] ?? null,
+          sharedUse: found.sharedUse,
           classAttr: {
             kind: found.classAttr.kind,
             staticParts: found.classAttr.staticParts.slice(0, 50),
@@ -488,6 +493,8 @@ interface TargetInput {
   tag: string
   text: string | null
   anchor: Anchor
+  /** Owner-stack frames the page reported. Checked against the files before use. */
+  owners: OwnerCandidate[]
   state: Target['state']
   styles: TargetStyle[]
   proposed: ProposedChange[]
@@ -560,6 +567,7 @@ function parseTarget(raw: unknown, index: number): TargetInput {
       selector: clip(typeof anchor.selector === 'string' ? anchor.selector : '', 1000),
       fingerprint: clip(typeof anchor.fingerprint === 'string' ? anchor.fingerprint : '', 200),
     },
+    owners: parseOwnerCandidates(value.owners),
     state: {
       pseudo: strings(state.pseudo, 10, 40),
       breakpoint: typeof state.breakpoint === 'string' ? clip(state.breakpoint, 40) : null,

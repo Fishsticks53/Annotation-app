@@ -62,6 +62,7 @@ describe('annotation queue', () => {
       grade: 'exact',
       component: 'Card',
       usage: null,
+      sharedUse: { component: 'Card', count: 0, sites: [], truncated: false, partial: false },
       classAttr: { kind: 'none', staticParts: [], dynamic: false },
     })
     assert.equal(annotation.targets[0]!.proposed[0]!.after, 'text-xl')

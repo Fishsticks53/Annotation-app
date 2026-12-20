@@ -30,6 +30,17 @@
         "http://127.0.0.1/*"
       ],
       "js": [
+        "main-world.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": [
         "content.js"
       ],
       "run_at": "document_start"

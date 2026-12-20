@@ -11,7 +11,8 @@ import { EditError, EditManager } from './edits.ts'
 import { PairingManager } from './pairing.ts'
 import { relativizePaths } from './paths.ts'
 import { QueueError, QueueStore, type Annotation, type AnnotationStatus } from './queue.ts'
-import { ResolveError, parseStamp, resolveStamp } from './resolve.ts'
+import { ResolveError, parseStamp, resolveWithSharedUse } from './resolve.ts'
+import { verifyOwners } from './usage.ts'
 import {
   RpcError,
   RpcErrorCode,
@@ -194,13 +195,18 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
       }
       case 'resolve':
         try {
-          return await resolveStamp(realRoot, stringParam(request.params, 'stamp'))
+          return await resolveWithSharedUse(realRoot, stringParam(request.params, 'stamp'))
         } catch (error) {
           if (error instanceof ResolveError) {
             throw new RpcError(RpcErrorCode.ResolveFailed, error.message, { reason: error.code })
           }
           throw error
         }
+      case 'usage': {
+        // Owner-stack frames from the page, each kept only if a component element starts there.
+        const params = typeof request.params === 'object' && request.params !== null ? (request.params as Record<string, unknown>) : {}
+        return { chain: await verifyOwners(realRoot, params.owners) }
+      }
       case 'applyEdit':
         try {
           await refuseWhileAgentWorks(request.params)

@@ -3,6 +3,7 @@
 
 import type { ClassOp } from '../edit/model.ts'
 import type { StyleEntry, StyleReport } from '../styles/report.ts'
+import type { OwnerCandidate } from '../content/owners.ts'
 import type { Anchor } from './anchors.ts'
 import type { AddParams, AnnotationStatus, AnnotationSummary, PayloadStyle, ProposedChange } from './types.ts'
 
@@ -52,6 +53,8 @@ export function buildAddParams(input: {
   described: Described
   styles: StyleReport | null
   proposed: ProposedChange[]
+  /** Owner-stack frames from the page. The helper checks them and fills source.usage from those it keeps. */
+  owners?: OwnerCandidate[]
 }): AddParams {
   const { described, styles } = input
   return {
@@ -64,6 +67,7 @@ export function buildAddParams(input: {
         tag: described.tag,
         text: described.text,
         anchor: described.anchor,
+        owners: input.owners ?? [],
         state: {
           pseudo: styles?.state.active ?? [],
           breakpoint: styles?.viewport.breakpoint ?? null,

@@ -12,8 +12,10 @@ import {
   type EditResult,
   type ResolvedLocation,
   type UndoResult,
+  type UsageSite,
 } from './helper-client.ts'
 import { gradeFor } from './content/layers.ts'
+import type { OwnerCandidate } from './content/owners.ts'
 import {
   EMPTY_TAB_STATE,
   PANEL_PORT,
@@ -30,7 +32,7 @@ import {
   type TabState,
   type WorkerMessage,
 } from './messages.ts'
-import { isInspectableUrl, sanitizePageState, sanitizePicked } from './picked.ts'
+import { isInspectableUrl, sanitizeOwners, sanitizePageState, sanitizePicked } from './picked.ts'
 import type { Anchor, AnchorState } from './queue/anchors.ts'
 import { ANNOTATION_ID, newAnnotationId, newOpId } from './queue/ids.ts'
 import { buildAddParams, sanitizeDescribed } from './queue/payload.ts'
@@ -112,6 +114,8 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
             stylesError: selection.stylesError,
             lastEdit: selection.lastEdit,
           })
+          // Check the usage site again too, in case the helper was down the first time.
+          if (selection.owners) await resolveUsage(message.tabId, selection.element.pickId, selection.owners)
         }
         return reply({ ok: true })
       }
@@ -287,6 +291,7 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
   switch (raw?.type) {
     case 'page-ready':
       // A new page in the tab: the old selection pointed at elements that are gone.
+      earlyOwners.delete(tabId)
       await writeTab(tabId, EMPTY_TAB_STATE)
       await trackTab(tabId)
       return
@@ -298,6 +303,18 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
     case 'picked': {
       const element = sanitizePicked(raw.element)
       if (element) await resolveSelection(tabId, element, Date.now(), { ...(await checkedStyles(raw.styles, raw.stylesError)), lastEdit: null })
+      // The owner stack can arrive before the pick is stored; it waits here until then.
+      const early = earlyOwners.get(tabId)
+      earlyOwners.delete(tabId)
+      if (element && early?.pickId === element.pickId) await resolveUsage(tabId, element.pickId, early.owners)
+      return
+    }
+    case 'owners': {
+      if (typeof raw.pickId !== 'number') return
+      const owners = sanitizeOwners(raw.owners)
+      const current = await readTab(tabId)
+      if (current.selection?.element.pickId === raw.pickId) await resolveUsage(tabId, raw.pickId, owners)
+      else earlyOwners.set(tabId, { pickId: raw.pickId, owners })
       return
     }
     case 'anchors': {
@@ -336,6 +353,7 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStates.delete(tabId)
+  earlyOwners.delete(tabId)
   void chrome.storage.session.remove(tabKey(tabId))
 })
 
@@ -349,7 +367,18 @@ async function resolveSelection(
   pickedAt: number,
   kept: Pick<Selection, 'styles' | 'stylesError' | 'lastEdit'>,
 ): Promise<void> {
-  const base = { element, pickedAt, location: null, error: null, resolving: false, ...kept }
+  const previous = (await readTab(tabId)).selection
+  const same = previous?.pickedAt === pickedAt
+  const base: Selection = {
+    element,
+    pickedAt,
+    location: null,
+    error: null,
+    resolving: false,
+    owners: same ? previous.owners : null,
+    usage: same ? previous.usage : null,
+    ...kept,
+  }
   if (!element.stamp) {
     await writeTab(tabId, {
       ...(await readTab(tabId)),
@@ -371,6 +400,37 @@ async function resolveSelection(
   const current = await readTab(tabId)
   if (current.selection?.pickedAt !== pickedAt) return // a newer pick replaced this one
   await writeTab(tabId, { ...current, selection: { ...current.selection, ...update, resolving: false } })
+}
+
+/** Owner stacks that arrived before their pick was stored, by tab. */
+const earlyOwners = new Map<number, { pickId: number; owners: OwnerCandidate[] }>()
+
+/**
+ * Asks the helper which of the page's owner frames point at a component
+ * element in the project. The first one it keeps is the usage site the panel
+ * shows next to the definition site. Display only: never used to pick the
+ * file manual mode writes.
+ */
+async function resolveUsage(tabId: number, pickId: number, owners: OwnerCandidate[]): Promise<void> {
+  const store = async (update: Partial<Selection>) => {
+    const current = await readTab(tabId)
+    if (current.selection?.element.pickId !== pickId) return
+    await writeTab(tabId, { ...current, selection: { ...current.selection, ...update } })
+  }
+  if (owners.length === 0) {
+    await store({ owners, usage: { chain: [], error: null } })
+    return
+  }
+  await store({ owners })
+  let usage: Selection['usage']
+  try {
+    const live = await ensureConnection()
+    const answer = await live.call<{ chain: UsageSite[] }>('usage', { owners })
+    usage = { chain: Array.isArray(answer?.chain) ? answer.chain.slice(0, 8) : [], error: null }
+  } catch (error) {
+    usage = { chain: [], error: error instanceof Error ? error.message : String(error) }
+  }
+  await store({ usage })
 }
 
 // --- annotation queue -----------------------------------------------------
@@ -443,6 +503,7 @@ async function addAnnotation(tabId: number, text: unknown, proposed: unknown): P
     described,
     styles: selection.styles,
     proposed: sanitizeProposed(proposed),
+    owners: selection.owners ?? [],
   })
   const outcome = await submit(pairing.projectId, { kind: 'add', id, params, at: Date.now() })
   void trackTab(tabId).catch(() => {})
@@ -650,6 +711,10 @@ async function commandTab(tabId: number, message: ContentCommand): Promise<PageS
   try {
     answer = await chrome.tabs.sendMessage(tabId, message, { frameId: 0 })
   } catch {
+    // The main-world reader first, so the content script can ask it about the first pick.
+    await chrome.scripting
+      .executeScript({ target: { tabId, frameIds: [0] }, files: ['main-world.js'], world: 'MAIN' })
+      .catch(() => {}) // without it, picking still works; only the usage site is missing
     await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['content.js'] })
     answer = await chrome.tabs.sendMessage(tabId, message, { frameId: 0 })
   }

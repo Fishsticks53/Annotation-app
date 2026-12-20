@@ -3,6 +3,7 @@ import { createFilter, normalizePath, type FilterPattern, type Plugin } from 'vi
 import { altClickLoggerSource } from './client.ts'
 import { stampJsx } from './stamp.ts'
 
+export { scanComponents, type ComponentElement, type ComponentScan, type ImportBinding } from './components.ts'
 export { findHostElements, isHostTag, stampJsx, type HostElement, type StampOptions, type StampResult } from './stamp.ts'
 
 export interface AnnotatePluginOptions {

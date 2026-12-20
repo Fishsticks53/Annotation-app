@@ -5,13 +5,21 @@ import { resolve } from 'node:path'
 import { build, defineConfig, type Plugin } from 'vite'
 
 const contentDir = resolve(import.meta.dirname, 'src/content')
+const mainWorldDir = resolve(import.meta.dirname, 'src/main-world')
+
+/** Classic scripts built on their own: the content script, and the reader that runs in the page's main world. */
+const classicScripts = [
+  { entry: resolve(contentDir, 'index.ts'), name: 'annotateContent', file: 'content.js' },
+  { entry: resolve(mainWorldDir, 'index.ts'), name: 'annotateMainWorld', file: 'main-world.js' },
+]
 
 /**
  * Chrome loads content scripts as classic scripts, not ES modules, so the
  * content script cannot share chunks with the other entries. After each main
- * build this builds src/content/index.ts again on its own, as one IIFE file at
- * dist/content.js. Its sources are added to the watch list, so
- * `vite build --watch` rebuilds it when they change.
+ * build this builds src/content/index.ts and src/main-world/index.ts again on
+ * their own, as IIFE files at dist/content.js and dist/main-world.js. Their
+ * sources are added to the watch list, so `vite build --watch` rebuilds them
+ * when they change.
  */
 function contentScript(): Plugin {
   let outDir = 'dist'
@@ -24,25 +32,24 @@ function contentScript(): Plugin {
       minify = config.build.minify
     },
     buildStart() {
-      for (const file of readdirSync(contentDir)) this.addWatchFile(resolve(contentDir, file))
+      for (const dir of [contentDir, mainWorldDir]) {
+        for (const file of readdirSync(dir)) this.addWatchFile(resolve(dir, file))
+      }
     },
     async writeBundle() {
-      await build({
-        configFile: false,
-        logLevel: 'warn',
-        publicDir: false,
-        build: {
-          outDir,
-          emptyOutDir: false,
-          minify,
-          lib: {
-            entry: resolve(contentDir, 'index.ts'),
-            formats: ['iife'],
-            name: 'annotateContent',
-            fileName: () => 'content.js',
+      for (const script of classicScripts) {
+        await build({
+          configFile: false,
+          logLevel: 'warn',
+          publicDir: false,
+          build: {
+            outDir,
+            emptyOutDir: false,
+            minify,
+            lib: { entry: script.entry, formats: ['iife'], name: script.name, fileName: () => script.file },
           },
-        },
-      })
+        })
+      }
     },
   }
 }
