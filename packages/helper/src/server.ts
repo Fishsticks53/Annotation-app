@@ -6,11 +6,12 @@ import type { Duplex } from 'node:stream'
 import path from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { HELPER_HOST, HELPER_NAME, HELPER_PORT_RANGE, HELPER_VERSION } from './constants.ts'
+import { agentPayload, claimNext, finish } from './agent.ts'
 import { EditError, EditManager } from './edits.ts'
 import { PairingManager } from './pairing.ts'
 import { relativizePaths } from './paths.ts'
 import { QueueError, QueueStore, type Annotation, type AnnotationStatus } from './queue.ts'
-import { ResolveError, resolveStamp } from './resolve.ts'
+import { ResolveError, parseStamp, resolveStamp } from './resolve.ts'
 import {
   RpcError,
   RpcErrorCode,
@@ -125,6 +126,28 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
   const isAllowedHost = (host: string | undefined) =>
     host === `${HELPER_HOST}:${port}` || host === `localhost:${port}`
 
+  /**
+   * The spec's rule for manual edits: no write to a file while an agent holds
+   * an annotation on it, so the two never edit the same file at once.
+   */
+  async function refuseWhileAgentWorks(params: unknown) {
+    const stamp = typeof params === 'object' && params !== null ? (params as { stamp?: unknown }).stamp : undefined
+    let file: string
+    try {
+      file = parseStamp(stamp).file
+    } catch {
+      return // edits.apply reports the bad stamp itself
+    }
+    const { annotations } = await queue.list({ status: 'in_progress' })
+    const busy = annotations.find((a) => a.targets.some((t) => t.source?.file === file))
+    if (busy) {
+      throw new EditError(
+        'agent-working',
+        `${busy.lease?.by ?? 'An agent'} is working on ${file} for an annotation. Save again once it is done or the claim lapses.`,
+      )
+    }
+  }
+
   async function unpair() {
     const wasPaired = await pairing.unpair()
     for (const connection of connections) connection.socket.close(CLOSE_UNPAIRED, 'unpaired')
@@ -180,6 +203,7 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
         }
       case 'applyEdit':
         try {
+          await refuseWhileAgentWorks(request.params)
           const result = await edits.apply(request.params)
           log(`Edited ${result.file}:${result.line} in ${result.ms} ms`)
           return result
@@ -349,6 +373,26 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
         }
         return sendJson(res, 200, { result: await queue.list(status === undefined ? {} : { status: status as AnnotationStatus }) })
       }
+      // The agent commands (milestone 7). Each answers with the agent's view of the annotation.
+      case 'next':
+      case 'show':
+      case 'done':
+      case 'fail':
+        return cliQueueCall(res, async () => {
+          const params = body as Record<string, unknown>
+          if (body.method === 'next') {
+            const claimed = await claimNext(queue, realRoot, typeof params.agent === 'string' ? params.agent : 'agent')
+            if (claimed) log(`${claimed.lease?.by ?? 'An agent'} claimed ${claimed.id}`)
+            return claimed
+          }
+          if (body.method === 'show') return queue.get(params.id)
+          const closed =
+            body.method === 'done'
+              ? await finish(queue, realRoot, params.id, { status: 'done', summary: params.summary, note: params.note, files: params.files })
+              : await finish(queue, realRoot, params.id, { status: 'failed', reason: params.reason })
+          log(`${closed.id} ${closed.status === 'done' ? 'done' : 'failed'}: ${closed.result?.summary.slice(0, 60) ?? ''}`)
+          return closed
+        })
       default:
         return sendJson(res, 400, { error: 'unknown method' })
     }
@@ -405,6 +449,18 @@ export function formatCode(code: string): string {
 }
 
 const STATUSES = new Set(['draft', 'open', 'in_progress', 'done', 'failed'])
+
+/** Runs a queue call for the CLI and answers with the agent payload, or the error with a fitting status. */
+async function cliQueueCall(res: ServerResponse, task: () => Promise<Annotation | null>): Promise<void> {
+  try {
+    const annotation = await task()
+    return sendJson(res, 200, { result: annotation ? agentPayload(annotation) : null })
+  } catch (error) {
+    if (!(error instanceof QueueError)) throw error
+    const status = error.code === 'not-found' ? 404 : error.code === 'bad-status' ? 409 : 422
+    return sendJson(res, status, { error: error.message, reason: error.code })
+  }
+}
 
 async function queueCall<T>(task: () => Promise<T>): Promise<T> {
   try {

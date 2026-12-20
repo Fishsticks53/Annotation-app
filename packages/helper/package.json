@@ -5,7 +5,7 @@
   "description": "Local helper and CLI: source mapping, pairing, edits, annotation queue.",
   "type": "module",
   "bin": {
-    "annotate": "./dist/cli.js"
+    "annotate": "./bin/annotate.js"
   },
   "exports": {
     ".": {
@@ -13,7 +13,7 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": ["bin", "dist"],
   "engines": {
     "node": ">=22.12.0"
   },
