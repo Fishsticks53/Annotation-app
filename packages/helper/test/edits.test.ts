@@ -286,4 +286,35 @@ describe('edit RPCs', () => {
     assert.equal(nothing.error?.data?.reason, 'nothing-to-undo')
     client.close()
   })
+
+  test('applyEdit refuses a file an agent has claimed an annotation on, until it is closed', async () => {
+    const root = await makeProject({ 'src/Page.tsx': PAGE })
+    const helper = await startHelper({ root, portRange: { first: 0, last: 0 }, git: async () => null })
+    running.push(helper)
+    const client = await connect(helper.port, { origin: EXTENSION_ORIGIN })
+    assert.ok((await client.call('pair', { code: helper.pairing.newCode().code })).result)
+
+    const id = `ann_${'01JFAGENT'.padEnd(26, '0')}`
+    await helper.queue.add({
+      id,
+      request: { text: 'Bigger heading' },
+      page: { url: 'http://localhost:5173/', route: '/' },
+      targets: [{ tag: 'h1', anchor: { stamp: 'src/Page.tsx:4:7', own: true, nth: 0, selector: 'h1', fingerprint: 'h1|Pricing' } }],
+    })
+    assert.equal((await helper.queue.claim('codex'))?.id, id)
+
+    const edit = async () => {
+      const resolved = (await client.call('resolve', { stamp: 'src/Page.tsx:4:7' })).result
+      return client.call('applyEdit', { stamp: 'src/Page.tsx:4:7', fileHash: resolved.fileHash, tag: 'h1', change: { type: 'text', from: 'Pricing', to: 'Plans' } })
+    }
+    const refused = await edit()
+    assert.equal(refused.error?.code, RpcErrorCode.EditFailed)
+    assert.equal(refused.error?.data?.reason, 'agent-working')
+    assert.match(refused.error!.message, /codex is working on src\/Page\.tsx/)
+    assert.equal(await readFile(path.join(root, 'src/Page.tsx'), 'utf8'), PAGE)
+
+    await helper.queue.close(id, { status: 'done', summary: 'ok' })
+    assert.ok((await edit()).result)
+    client.close()
+  })
 })
