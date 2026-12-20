@@ -10,11 +10,15 @@
 import type { ContentCommand, ContentMessage, PageState, PickedElement } from '../messages.ts'
 import { collapseLayers, hoverLabel, isTransparent, nextLayer, type Box, type LayerInfo } from './layers.ts'
 import { Overlay } from './overlay.ts'
+import { readStyles } from './provenance.ts'
 
 const STAMP_ATTR = 'data-ann-loc'
 /** Set on <html> while picking, so the Vite plugin's Alt+click logger steps aside. */
 const ACTIVE_ATTR = 'data-annotate-inspecting'
 const LOADED_FLAG = '__annotateContentScript'
+/** States whose change makes the selected element's styles worth reading again. */
+const WATCHED_STATES = [':hover', ':active', ':focus', ':focus-visible', ':focus-within', ':disabled', ':checked']
+const STYLES_DEBOUNCE_MS = 150
 
 type Flagged = typeof globalThis & { [LOADED_FLAG]?: boolean }
 
@@ -34,8 +38,15 @@ function start(): void {
   let pointer: { x: number; y: number } | null = null
   let layers: Element[] = []
   let layerIndex = 0
-  let selected: { element: Element; stamp: string | null; nth: number } | null = null
+  let selected: { element: Element; stamp: string | null; nth: number; pickId: number; states: string } | null = null
+  let pickCount = 0
   let frame = 0
+  let stylesTimer: ReturnType<typeof setTimeout> | null = null
+  // Watches the selected element's class and style attributes, and the <head> for CSS hot reloads.
+  const attributeObserver = new MutationObserver(() => scheduleStylesRead())
+  const headObserver = new MutationObserver((records) => {
+    if (records.some(isStyleChange)) scheduleStylesRead()
+  })
 
   const state = (): PageState => ({ inspecting, frozen })
 
@@ -58,7 +69,12 @@ function start(): void {
         break
       case 'clear-selection':
         selected = null
+        attributeObserver.disconnect()
+        headObserver.disconnect()
         overlay.hideSelected()
+        break
+      case 'read-styles':
+        sendStyles()
         break
       case 'get-state':
         break
@@ -138,6 +154,7 @@ function start(): void {
     const stamp = stamped?.getAttribute(STAMP_ATTR) ?? null
     const rect = element.getBoundingClientRect()
     const picked: PickedElement = {
+      pickId: 0,
       tag: element.localName,
       stamp,
       ownStamp: stamped === element,
@@ -146,9 +163,51 @@ function start(): void {
       height: rect.height,
     }
     const ownStamp = element.getAttribute(STAMP_ATTR)
-    selected = { element, stamp: ownStamp, nth: ownStamp ? sameStampIndex(element, ownStamp) : 0 }
+    const pickId = ++pickCount
+    picked.pickId = pickId
+    selected = { element, stamp: ownStamp, nth: ownStamp ? sameStampIndex(element, ownStamp) : 0, pickId, states: '' }
     setInspecting(false)
-    send({ type: 'picked', element: picked })
+    watchSelected(element)
+    send({ type: 'picked', element: picked, ...stylesFor(element) })
+  }
+
+  // --- styles -------------------------------------------------------------
+
+  function stylesFor(element: Element): { styles: ReturnType<typeof readStyles> | null; stylesError: string | null } {
+    try {
+      return { styles: readStyles(element), stylesError: null }
+    } catch (error) {
+      console.warn('[annotate] could not read styles', error)
+      return { styles: null, stylesError: `Could not read this element's styles: ${error instanceof Error ? error.message : String(error)}` }
+    }
+  }
+
+  function watchSelected(element: Element): void {
+    attributeObserver.disconnect()
+    attributeObserver.observe(element, { attributes: true, attributeFilter: ['class', 'style'] })
+    headObserver.disconnect()
+    if (document.head) headObserver.observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true })
+    if (selected) selected.states = stateKey(element)
+  }
+
+  function scheduleStylesRead(): void {
+    if (!selected) return
+    if (stylesTimer) clearTimeout(stylesTimer)
+    stylesTimer = setTimeout(() => {
+      stylesTimer = null
+      sendStyles()
+    }, STYLES_DEBOUNCE_MS)
+  }
+
+  function sendStyles(): void {
+    const element = currentSelected()
+    if (!selected) return
+    if (!element) {
+      send({ type: 'styles', pickId: selected.pickId, styles: null, stylesError: 'The selected element is no longer on the page.' })
+      return
+    }
+    selected.states = stateKey(element)
+    send({ type: 'styles', pickId: selected.pickId, ...stylesFor(element) })
   }
 
   // --- drawing ------------------------------------------------------------
@@ -185,8 +244,16 @@ function start(): void {
     }
     if (selected) {
       const element = currentSelected()
-      if (element) overlay.showSelected(toBox(element.getBoundingClientRect()))
-      else overlay.hideSelected()
+      if (element) {
+        overlay.showSelected(toBox(element.getBoundingClientRect()))
+        // Hovering, focusing or disabling the element changes which rules apply.
+        if (stateKey(element) !== selected.states) {
+          selected.states = stateKey(element)
+          scheduleStylesRead()
+        }
+      } else {
+        overlay.hideSelected()
+      }
     }
     schedule()
   }
@@ -197,7 +264,12 @@ function start(): void {
     if (selected.element.isConnected) return selected.element
     if (!selected.stamp) return null
     const again = document.querySelectorAll(`[${STAMP_ATTR}="${CSS.escape(selected.stamp)}"]`)[selected.nth]
-    if (again) selected.element = again
+    if (again) {
+      // A hot reload replaced the element: follow the new one and read its styles again.
+      selected.element = again
+      watchSelected(again)
+      scheduleStylesRead()
+    }
     return again ?? null
   }
 
@@ -222,6 +294,9 @@ function start(): void {
     },
     passiveCapture,
   )
+
+  // The active breakpoint follows the viewport width.
+  addEventListener('resize', () => scheduleStylesRead(), { passive: true })
 
   // While picking, presses never reach the page, so picking a link or button does not use it.
   for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'dblclick', 'auxclick', 'touchstart', 'touchend']) {
@@ -301,6 +376,25 @@ function send(message: ContentMessage): void {
   } catch {
     // The extension was reloaded; this copy of the script is orphaned.
   }
+}
+
+function stateKey(element: Element): string {
+  return WATCHED_STATES.filter((pseudo) => {
+    try {
+      return element.matches(pseudo)
+    } catch {
+      return false
+    }
+  }).join(' ')
+}
+
+/** True for changes to stylesheets in <head>, ignoring the picker's own <style>. */
+function isStyleChange(record: MutationRecord): boolean {
+  const isSheet = (node: Node) =>
+    node instanceof Element && (node.localName === 'style' || node.localName === 'link') && !node.hasAttribute('data-annotate')
+  if (record.type === 'childList') return [...record.addedNodes, ...record.removedNodes].some(isSheet)
+  const target = record.target instanceof Element ? record.target : record.target.parentElement
+  return target !== null && isSheet(target)
 }
 
 function toBox(rect: DOMRect): Box {

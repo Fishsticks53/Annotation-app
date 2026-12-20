@@ -129,6 +129,11 @@ describe('helper server', () => {
     assert.equal(refused.error?.data.reason, 'not-allowed')
     const badParams = await client.call('resolve', { stamp: 42 })
     assert.equal(badParams.error?.code, RpcErrorCode.InvalidParams)
+    const named = await client.call('relativize', {
+      paths: [path.join(helper.realRoot, 'src', 'index.css') + '?direct', '/somewhere/else.css', 'relative.css', 7],
+    })
+    assert.deepEqual(named.result, ['src/index.css', null, null, null])
+    assert.equal((await client.call('relativize', { paths: 'x' })).error?.code, RpcErrorCode.InvalidParams)
     assert.equal((await client.call('nope')).error?.code, RpcErrorCode.MethodNotFound)
     assert.deepEqual((await client.call('ping')).result, {})
     assert.equal((await client.sendRaw('not json')).error?.code, RpcErrorCode.ParseError)

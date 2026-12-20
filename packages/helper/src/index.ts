@@ -1,5 +1,6 @@
 export * from './constants.ts'
 export { PairingManager, PAIRING_CODE_TTL_MS, MAX_CODE_ATTEMPTS, type PairingRecord } from './pairing.ts'
+export { relativizePaths } from './paths.ts'
 export { resolveStamp, parseStamp, ResolveError, type ResolvedLocation } from './resolve.ts'
 export { startHelper, formatCode, HelperStartError, CLOSE_UNPAIRED, CLOSE_AUTH_TIMEOUT, type HelperOptions, type RunningHelper } from './server.ts'
 export { type ResolveErrorCode } from './resolve.ts'

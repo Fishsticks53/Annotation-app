@@ -26,6 +26,8 @@ import {
   type WorkerMessage,
 } from './messages.ts'
 import { isInspectableUrl, sanitizePageState, sanitizePicked } from './picked.ts'
+import { sheetLabel, type StyleReport } from './styles/report.ts'
+import { sanitizeStyleReport } from './styles/sanitize.ts'
 
 interface StoredPairing {
   port: number
@@ -92,9 +94,18 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
         return reply({ ok: true })
       case 'retry': {
         const selection = (await readTab(message.tabId)).selection
-        if (selection) await resolveSelection(message.tabId, selection.element, selection.pickedAt)
+        if (selection) {
+          await resolveSelection(message.tabId, selection.element, selection.pickedAt, {
+            styles: selection.styles,
+            stylesError: selection.stylesError,
+          })
+        }
         return reply({ ok: true })
       }
+      case 'refresh-styles':
+        // The content script answers with a "styles" message.
+        await commandTab(message.tabId, { type: 'read-styles' })
+        return reply({ ok: true })
     }
   } catch (error) {
     reply({ ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -233,7 +244,15 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
     }
     case 'picked': {
       const element = sanitizePicked(raw.element)
-      if (element) await resolveSelection(tabId, element, Date.now())
+      if (element) await resolveSelection(tabId, element, Date.now(), await checkedStyles(raw.styles, raw.stylesError))
+      return
+    }
+    case 'styles': {
+      const update = await checkedStyles(raw.styles, raw.stylesError)
+      const current = await readTab(tabId)
+      // Only for the element still selected: a late answer for an older pick is dropped.
+      if (!current.selection || current.selection.element.pickId !== raw.pickId) return
+      await writeTab(tabId, { ...current, selection: { ...current.selection, ...update } })
       return
     }
   }
@@ -259,8 +278,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
  * Looks up the picked element's stamp on the helper and stores the result.
  * `pickedAt` tells a late answer for an older pick apart from the current one.
  */
-async function resolveSelection(tabId: number, element: PickedElement, pickedAt: number): Promise<void> {
-  const base = { element, pickedAt, location: null, error: null, resolving: false }
+async function resolveSelection(
+  tabId: number,
+  element: PickedElement,
+  pickedAt: number,
+  styles: Pick<Selection, 'styles' | 'stylesError'>,
+): Promise<void> {
+  const base = { element, pickedAt, location: null, error: null, resolving: false, ...styles }
   if (!element.stamp) {
     await writeTab(tabId, {
       ...(await readTab(tabId)),
@@ -282,6 +306,36 @@ async function resolveSelection(tabId: number, element: PickedElement, pickedAt:
   const current = await readTab(tabId)
   if (current.selection?.pickedAt !== pickedAt) return // a newer pick replaced this one
   await writeTab(tabId, { ...current, selection: { ...current.selection, ...update, resolving: false } })
+}
+
+/**
+ * Checks a style report from the page and names its stylesheets. The page gives
+ * them as Vite dev ids, which are absolute paths; the helper turns those inside
+ * the project into project-relative ones. Absolute paths are not kept.
+ */
+async function checkedStyles(rawStyles: unknown, rawError: unknown): Promise<Pick<Selection, 'styles' | 'stylesError'>> {
+  const stylesError = typeof rawError === 'string' ? rawError.slice(0, 500) : null
+  const styles = sanitizeStyleReport(rawStyles)
+  if (!styles) return { styles: null, stylesError: stylesError ?? (rawStyles ? 'The page sent styles that could not be read.' : null) }
+  return { styles: await nameSheets(styles), stylesError }
+}
+
+async function nameSheets(styles: StyleReport): Promise<StyleReport> {
+  const ids = [...new Set(styles.sheets.map((sheet) => sheet.id).filter((id): id is string => id !== null))]
+  let relative: Array<string | null> = []
+  const live = ids.length > 0 ? await ensureConnection().catch(() => null) : null
+  if (live) {
+    try {
+      relative = await live.call<Array<string | null>>('relativize', { paths: ids })
+    } catch {
+      // An older helper or a dropped socket: file names are still shown.
+    }
+  }
+  const named = new Map(ids.map((id, index) => [id, typeof relative[index] === 'string' ? relative[index]! : sheetLabel(id)]))
+  return {
+    ...styles,
+    sheets: styles.sheets.map((sheet) => ({ id: null, label: sheet.id ? (named.get(sheet.id) ?? sheetLabel(sheet.id)) : sheet.label })),
+  }
 }
 
 /**

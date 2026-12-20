@@ -2,7 +2,7 @@
 
 Click an element in a running React + Vite + Tailwind app, see exactly which Tailwind class or CSS rule set each style, then either save a class edit straight to the source file (manual mode) or hand a precise request to any coding agent (agent mode).
 
-This repo is at **milestone 3**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, and the extension's element picker with a side panel that shows where the picked element lives. The style panel and edits come next.
+This repo is at **milestone 4**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, and a side panel that shows where the picked element lives and where each of its styles comes from. Edits come next.
 
 ## What's here
 
@@ -10,8 +10,8 @@ This repo is at **milestone 3**: the demo app, the dev-only Vite plugin that tag
 | --- | --- | --- |
 | `apps/demo` | React 19 + Vite 8 + Tailwind v4 pricing page built from shadcn-style components (`cn()`, `cva` variants) | Working |
 | `packages/vite-plugin` | Dev-only Vite plugin that stamps host JSX with `data-ann-loc="file:line:col"` | Working (milestone 1) |
-| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair` and the `resolve` RPC work (milestone 2); other commands are stubs (milestones 6, 7) |
-| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3) |
+| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair` and the `resolve` and `relativize` RPCs work (milestones 2, 4); other commands are stubs (milestones 6, 7) |
+| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4) |
 
 The demo deliberately mixes the class forms the tool has to handle: plain string literals, a template literal, `cn()` with conditionals, and `cva` variants.
 
@@ -114,6 +114,24 @@ How it works: the content script runs in every `http://localhost` and `http://12
 
 Limits for now: menus that open on CSS `:hover` alone close when the pointer leaves, because holding `:hover` needs the DevTools Protocol (milestone 10). Elements inside iframes can't be picked.
 
+## Style provenance (milestone 4)
+
+Below the selected element, the side panel lists its styles in four groups (Layout, Typography, Fill and border, Other). Each row shows the computed value and where it comes from:
+
+- **Tailwind class**, such as `bg-brand-600`, with its variants (`md:hover:…`) and the theme variable behind the value, such as `--color-brand-600` with a color swatch. A class on a parent that styles its children, like `space-y-2`, is named with its parent.
+- **CSS rule**, with its selector, file and cascade layer, for anything that is not a Tailwind utility (Tailwind's base styles included).
+- **style attribute**, or **inherited from** an ancestor, which is named along with its own source. A reset that says `inherit` (Tailwind sets `color: inherit` on buttons) shows both.
+- Values that go through Tailwind's internal variables are traced: a `ring-2` box shadow lists `--tw-ring-color` from `ring-brand-500`, and its token.
+- **Show other rules** lists declarations that lose (struck through) and ones waiting on a state or breakpoint: "hover:bg-brand-700, on hover", "md:flex, at 48rem (768px) and up".
+
+The header gives the viewport width, the active Tailwind breakpoint, dark mode, and any state the element had when read. Rows set only by Tailwind's base styles (`margin: 0` on everything) are hidden until you tick the box. The panel reads the styles again when the element is hovered or focused, its classes change, the window is resized or Vite hot-reloads the CSS; **Read again** does it by hand.
+
+How it works: Vite serves CSS in dev as same-origin `<style>` tags, so the content script reads every rule through the CSSOM, with no extra permission. It walks `@layer`, `@media`, `@supports` and nested rules, matches each selector with `element.matches()` (and again with `:hover`, `:focus` and the like removed, to find rules for other states), then applies the cascade: `!important`, the style attribute, cascade layers (reversed for `!important`), specificity, then order. Stylesheet names are made project-relative by the helper's `relativize` RPC, which only compares text and reads nothing from disk; absolute paths are not kept.
+
+Checked by `test/demo-provenance.test.ts`: 30 elements of the demo, rendered through the demo's own Vite pipeline with its real Tailwind output, at two viewport widths and with a hovered button. That check runs in Node with a stand-in DOM, not in Chrome.
+
+Limits for now: styles of pseudo-elements (`::placeholder`, `::before`) are not listed. Container queries are shown as "not checked". Stylesheets from another origin without CORS can't be read, and the panel says how many were skipped. Holding `:hover` to read hover styles live needs the DevTools Protocol (milestone 10); until then they are listed as waiting on hover.
+
 ## Build order
 
 Source mapping comes first, because every later milestone depends on it.
@@ -124,7 +142,7 @@ Source mapping comes first, because every later milestone depends on it.
 | 1 | Vite plugin stamping (done) |
 | 2 | Helper skeleton and pairing (done) |
 | 3 | Extension picker and panel shell (done) |
-| 4 | Style provenance (CSSOM) |
+| 4 | Style provenance (CSSOM) (done) |
 | 5 | Manual class and text edits |
 | 6 | Annotation queue |
 | 7 | CLI and skill file |
