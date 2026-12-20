@@ -1,10 +1,6 @@
-export const HELPER_VERSION = '0.0.0'
-
-/** Loopback only. The helper must never bind to 0.0.0.0. */
-export const HELPER_HOST = '127.0.0.1'
-
-/** The helper picks a free port from this range and records it in .annotate/helper.json. */
-export const HELPER_PORT_RANGE = { first: 5750, last: 5759 } as const
-
-/** Folder in the user's project that holds helper state. */
-export const STATE_DIR = '.annotate'
+export * from './constants.ts'
+export { PairingManager, PAIRING_CODE_TTL_MS, MAX_CODE_ATTEMPTS, type PairingRecord } from './pairing.ts'
+export { resolveStamp, parseStamp, ResolveError, type ResolvedLocation } from './resolve.ts'
+export { startHelper, formatCode, HelperStartError, CLOSE_UNPAIRED, CLOSE_AUTH_TIMEOUT, type HelperOptions, type RunningHelper } from './server.ts'
+export { type ResolveErrorCode } from './resolve.ts'
+export { RpcErrorCode } from './rpc.ts'

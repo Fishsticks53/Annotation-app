@@ -2,7 +2,7 @@
   "name": "@annotate/helper",
   "version": "0.0.0",
   "private": true,
-  "description": "Local helper and CLI: source mapping, edits, annotation queue.",
+  "description": "Local helper and CLI: source mapping, pairing, edits, annotation queue.",
   "type": "module",
   "bin": {
     "annotate": "./dist/cli.js"
@@ -19,11 +19,21 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "start": "node dist/cli.js"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "start": "node dist/cli.js",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test --test-reporter=spec \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@annotate/vite-plugin": "workspace:*",
+    "ws": "^8.23.4"
+  },
+  "peerDependencies": {
+    "vite": "^8.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "typescript": "~7.1.2"
+    "@types/ws": "^8.18.2",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.4"
   }
 }

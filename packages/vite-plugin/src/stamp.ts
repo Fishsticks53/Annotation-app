@@ -30,16 +30,66 @@ export interface StampResult {
  * caller can hand the original code on untouched.
  */
 export function stampJsx(code: string, options: StampOptions): StampResult | null {
+  const elements = findHostElements(code, options)
+  // A file that does not parse is left for the next plugin to report.
+  if (!elements || elements.length === 0) return null
+
+  const s = new MagicString(code)
+  for (const element of elements) {
+    const value = `${options.relativePath}:${element.line}:${element.column}`
+    s.appendLeft(element.nameEnd, ` ${options.attribute}=${jsxAttributeValue(value)}`)
+  }
+  return {
+    code: s.toString(),
+    map: s.generateMap({ source: options.filename, hires: 'boundary', includeContent: true }),
+    count: elements.length,
+  }
+}
+
+export interface HostElement {
+  /** Tag name, for example `button`. */
+  tag: string
+  /** 1-based line of the opening tag's `<`. */
+  line: number
+  /** 1-based column (UTF-16 code units) of the opening tag's `<`. */
+  column: number
+  /** Name of the innermost enclosing PascalCase function, class or variable, if any. */
+  component: string | null
+  /** UTF-16 offset just after the tag name, where the attribute is inserted. */
+  nameEnd: number
+}
+
+/**
+ * Lists the host JSX elements that `stampJsx` stamps, in source order, with
+ * the component each one is defined in. The helper uses this to check that a
+ * location really is one the plugin stamped before it trusts it.
+ *
+ * Returns `null` when the file does not parse.
+ */
+export function findHostElements(
+  code: string,
+  options: Pick<StampOptions, 'filename' | 'attribute'>,
+): HostElement[] | null {
   const lang = /\.jsx$/i.test(options.filename) ? 'jsx' : 'tsx'
   const parsed = parseSync(options.filename, code, { lang })
-  // A file that does not parse is left for the next plugin to report.
   if (parsed.errors.length > 0) return null
 
   const lineStarts = computeLineStarts(code)
-  const s = new MagicString(code)
-  let count = 0
+  const scopes: NamedRange[] = []
+  const found: Array<Omit<HostElement, 'component'> & { start: number }> = []
 
   new Visitor({
+    FunctionDeclaration(node) {
+      if (node.id) scopes.push({ name: node.id.name, start: node.start, end: node.end })
+    },
+    ClassDeclaration(node) {
+      if (node.id) scopes.push({ name: node.id.name, start: node.start, end: node.end })
+    },
+    VariableDeclarator(node) {
+      if (node.id.type === 'Identifier' && node.init) {
+        scopes.push({ name: node.id.name, start: node.init.start, end: node.init.end })
+      }
+    },
     JSXOpeningElement(node) {
       const name = node.name
       if (name.type !== 'JSXIdentifier' || !isHostTag(name.name)) return
@@ -50,20 +100,28 @@ export function stampJsx(code: string, options: StampOptions): StampResult | nul
           attr.name.name === options.attribute,
       )
       if (hasAttribute) return
-
       const { line, column } = positionAt(lineStarts, node.start)
-      const value = `${options.relativePath}:${line}:${column}`
-      s.appendLeft(name.end, ` ${options.attribute}=${jsxAttributeValue(value)}`)
-      count++
+      found.push({ tag: name.name, line, column, nameEnd: name.end, start: node.start })
     },
   }).visit(parsed.program)
 
-  if (count === 0) return null
-  return {
-    code: s.toString(),
-    map: s.generateMap({ source: options.filename, hires: 'boundary', includeContent: true }),
-    count,
+  return found.map(({ start, ...element }) => ({ ...element, component: componentAt(scopes, start) }))
+}
+
+interface NamedRange {
+  name: string
+  start: number
+  end: number
+}
+
+/** The innermost range around `offset` whose name looks like a React component. */
+function componentAt(scopes: NamedRange[], offset: number): string | null {
+  let best: NamedRange | null = null
+  for (const scope of scopes) {
+    if (!/^[A-Z]/.test(scope.name) || offset < scope.start || offset >= scope.end) continue
+    if (!best || scope.end - scope.start < best.end - best.start) best = scope
   }
+  return best?.name ?? null
 }
 
 /** React treats a tag as a DOM element when it starts with a lowercase letter. */
