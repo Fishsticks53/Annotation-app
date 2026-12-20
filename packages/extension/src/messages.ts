@@ -4,6 +4,7 @@
 
 import type { HelperHealth, ResolvedLocation } from './helper-client.ts'
 import type { Grade } from './content/layers.ts'
+import type { StyleReport } from './styles/report.ts'
 
 export const PANEL_PORT = 'panel'
 
@@ -21,6 +22,8 @@ export type ConnectionStatus =
  * the helper, which checks the stamp against the files on disk.
  */
 export interface PickedElement {
+  /** Counts picks in the page, so a late style update for an older pick is dropped. */
+  pickId: number
   tag: string
   /** The element's own `data-ann-loc`, or the nearest stamped ancestor's. Null when neither exists. */
   stamp: string | null
@@ -49,6 +52,10 @@ export interface Selection {
   /** Why there is no location, when there is none and the lookup finished. */
   error: string | null
   resolving: boolean
+  /** Where each style comes from. Read again when the element's state, the viewport or the page's CSS changes. */
+  styles: StyleReport | null
+  /** Why the styles could not be read, when they could not. */
+  stylesError: string | null
 }
 
 /** Everything the side panel shows for one tab. */
@@ -68,6 +75,7 @@ export type PanelRequest =
   | { type: 'freeze'; tabId: number; on: boolean }
   | { type: 'clear'; tabId: number }
   | { type: 'retry'; tabId: number }
+  | { type: 'refresh-styles'; tabId: number }
 
 export type PanelRequestMessage = PanelRequest & { requestId: number }
 
@@ -82,7 +90,9 @@ export type ContentMessage =
   /** Sent when the content script starts, so state left from the previous page is dropped. */
   | { type: 'page-ready' }
   | { type: 'page-state'; state: PageState }
-  | { type: 'picked'; element: PickedElement }
+  | { type: 'picked'; element: PickedElement; styles: StyleReport | null; stylesError: string | null }
+  /** The selected element's styles, read again after a hover change, resize, CSS hot reload or a request. */
+  | { type: 'styles'; pickId: number; styles: StyleReport | null; stylesError: string | null }
 
 /** Service worker to content script. Each one is answered with the page's PageState. */
 export type ContentCommand =
@@ -92,4 +102,6 @@ export type ContentCommand =
   /** Turns freeze on or off. Turning it on also turns the picker on. */
   | { type: 'toggle-freeze' }
   | { type: 'clear-selection' }
+  /** Reads the selected element's styles again and sends them as a "styles" message. */
+  | { type: 'read-styles' }
   | { type: 'get-state' }

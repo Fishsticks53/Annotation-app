@@ -2,11 +2,12 @@ import { useEffect, useState, type ButtonHTMLAttributes, type FormEvent } from '
 import type { Grade } from '../content/layers.ts'
 import type { HelperHealth } from '../helper-client.ts'
 import { EMPTY_TAB_STATE, type ConnectionStatus, type PanelRequest, type Selection, type TabState } from '../messages.ts'
+import { StylePanel } from './StylePanel.tsx'
 import { useActiveTab, useWorker } from './useWorker.ts'
 
-// Side panel. Milestone 2 added pairing with the helper; milestone 3 adds the
-// picker and the selected element's source; milestone 4 adds the style panel,
-// milestone 6 the queue.
+// Side panel. Milestone 2 added pairing with the helper, milestone 3 the
+// picker and the selected element's source, milestone 4 the style panel.
+// Milestone 5 makes classes editable, milestone 6 adds the queue.
 export function App() {
   const { status, tabStates, request, rememberTab } = useWorker()
 
@@ -220,6 +221,13 @@ function TabPicker({
         {error && <p className="text-red-700">{error}</p>}
       </section>
       <SelectionCard selection={state.selection} tabId={tabId} run={run} />
+      {state.selection && (
+        <StylePanel
+          styles={state.selection.styles}
+          error={state.selection.stylesError}
+          onRefresh={() => run({ type: 'refresh-styles', tabId })}
+        />
+      )}
     </>
   )
 }

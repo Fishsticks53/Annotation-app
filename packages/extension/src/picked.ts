@@ -23,7 +23,8 @@ export function sanitizePicked(raw: unknown): PickedElement | null {
       ? value.stampedTag.toLowerCase()
       : null
 
-  return { tag, stamp, ownStamp, stampedTag, width: size(value.width), height: size(value.height) }
+  const pickId = typeof value.pickId === 'number' && Number.isSafeInteger(value.pickId) && value.pickId >= 0 ? value.pickId : 0
+  return { pickId, tag, stamp, ownStamp, stampedTag, width: size(value.width), height: size(value.height) }
 }
 
 export function sanitizePageState(raw: unknown): PageState | null {

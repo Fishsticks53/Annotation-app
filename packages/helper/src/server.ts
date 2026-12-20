@@ -7,6 +7,7 @@ import path from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { HELPER_HOST, HELPER_NAME, HELPER_PORT_RANGE, HELPER_VERSION } from './constants.ts'
 import { PairingManager } from './pairing.ts'
+import { relativizePaths } from './paths.ts'
 import { ResolveError, resolveStamp } from './resolve.ts'
 import {
   RpcError,
@@ -158,6 +159,14 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
           }
           throw error
         }
+      case 'relativize': {
+        const paths = typeof request.params === 'object' && request.params !== null ? (request.params as { paths?: unknown }).paths : undefined
+        try {
+          return relativizePaths([...new Set([realRoot, path.resolve(options.root)])], paths)
+        } catch (error) {
+          throw new RpcError(RpcErrorCode.InvalidParams, error instanceof Error ? error.message : String(error))
+        }
+      }
       default:
         throw new RpcError(RpcErrorCode.MethodNotFound, `Unknown method ${JSON.stringify(request.method)}`)
     }
