@@ -16,6 +16,7 @@ export const RpcErrorCode = {
   PairingFailed: -32002,
   ResolveFailed: -32010,
   EditFailed: -32020,
+  QueueFailed: -32030,
 } as const
 
 export interface HelperHealth {
@@ -139,6 +140,7 @@ export class HelperConnection {
   #nextId = 1
   #pending = new Map<number, Pending>()
   #closeListeners: Array<(code: number, reason: string) => void> = []
+  #notificationListeners: Array<(method: string, params: unknown) => void> = []
 
   private constructor(port: number, socket: WebSocket) {
     this.port = port
@@ -181,6 +183,11 @@ export class HelperConnection {
     this.#closeListeners.push(listener)
   }
 
+  /** Hears messages the helper sends on its own, such as queueChanged. */
+  onNotification(listener: (method: string, params: unknown) => void): void {
+    this.#notificationListeners.push(listener)
+  }
+
   call<T>(method: string, params?: unknown, timeoutMs = 5000): Promise<T> {
     const id = this.#nextId++
     return new Promise<T>((resolve, reject) => {
@@ -199,10 +206,14 @@ export class HelperConnection {
 
   #onMessage(data: unknown): void {
     if (typeof data !== 'string') return
-    let message: { id?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } }
+    let message: { id?: unknown; method?: unknown; params?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown; data?: unknown } }
     try {
       message = JSON.parse(data)
     } catch {
+      return
+    }
+    if (message.id === undefined && typeof message.method === 'string') {
+      for (const listener of this.#notificationListeners) listener(message.method, message.params)
       return
     }
     if (typeof message.id !== 'number') return

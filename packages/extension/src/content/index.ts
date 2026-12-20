@@ -9,6 +9,8 @@
 
 import { previewClasses } from '../edit/model.ts'
 import type { ContentCommand, ContentMessage, EditPreview, PageState, PickedElement } from '../messages.ts'
+import { anchorFor, documentAdapter, locate, type Anchor, type AnchorState } from '../queue/anchors.ts'
+import type { Described } from '../queue/payload.ts'
 import { collapseLayers, hoverLabel, isTransparent, nextLayer, type Box, type LayerInfo } from './layers.ts'
 import { Overlay } from './overlay.ts'
 import { readStyles } from './provenance.ts'
@@ -20,6 +22,9 @@ const LOADED_FLAG = '__annotateContentScript'
 /** States whose change makes the selected element's styles worth reading again. */
 const WATCHED_STATES = [':hover', ':active', ':focus', ':focus-visible', ':focus-within', ':disabled', ':checked']
 const STYLES_DEBOUNCE_MS = 150
+/** Annotations are looked for again this long after the page stops changing. */
+const TRACK_DEBOUNCE_MS = 250
+const FLASH_MS = 1600
 
 type Flagged = typeof globalThis & { [LOADED_FLAG]?: boolean }
 
@@ -50,6 +55,14 @@ function start(): void {
   const headObserver = new MutationObserver((records) => {
     if (records.some(isStyleChange)) scheduleStylesRead()
   })
+
+  // Annotations made on this route, found again whenever the page changes (a
+  // React render after load, a route change, a hot reload after an edit).
+  let tracked: Array<{ id: string; anchor: Anchor }> = []
+  let lastResults = ''
+  let trackTimer: ReturnType<typeof setTimeout> | null = null
+  const trackObserver = new MutationObserver(() => scheduleTrack())
+  let flash: { element: Element; until: number } | null = null
 
   const state = (): PageState => ({ inspecting, frozen })
 
@@ -87,6 +100,15 @@ function start(): void {
         endPreview(message.restore === true)
         break
       case 'get-state':
+        break
+      case 'describe':
+        sendResponse(describe())
+        return
+      case 'track':
+        setTracked(Array.isArray(message.annotations) ? message.annotations : [])
+        break
+      case 'show-annotation':
+        showAnnotation(message.anchor)
         break
       default:
         return
@@ -261,10 +283,77 @@ function start(): void {
     previewed = new Map()
   }
 
+  // --- annotations ----------------------------------------------------------
+
+  /** What an annotation needs about the selected element: where it is, how to find it again, and its text. */
+  function describe(): Described | null {
+    const element = currentSelected()
+    if (!selected || !element) return null
+    return {
+      pickId: selected.pickId,
+      url: location.href,
+      viewport: { width: innerWidth, height: innerHeight },
+      tag: element.localName,
+      text: element.textContent,
+      disabled: element.matches(':disabled'),
+      anchor: anchorFor(documentAdapter, element),
+    }
+  }
+
+  function setTracked(list: Array<{ id: string; anchor: Anchor }>): void {
+    tracked = list.filter((item) => typeof item?.id === 'string' && typeof item.anchor === 'object' && item.anchor !== null)
+    lastResults = ''
+    trackObserver.disconnect()
+    if (tracked.length > 0) {
+      trackObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: [STAMP_ATTR, 'id'],
+      })
+    }
+    reportTracked()
+  }
+
+  function scheduleTrack(): void {
+    if (trackTimer) clearTimeout(trackTimer)
+    trackTimer = setTimeout(() => {
+      trackTimer = null
+      reportTracked()
+    }, TRACK_DEBOUNCE_MS)
+  }
+
+  /** Looks for every tracked annotation and tells the service worker when any result changed. */
+  function reportTracked(): void {
+    const results: Record<string, AnchorState> = {}
+    for (const { id, anchor } of tracked) {
+      try {
+        results[id] = locate(documentAdapter, anchor).state
+      } catch {
+        results[id] = 'lost'
+      }
+    }
+    const key = JSON.stringify(results)
+    if (key === lastResults) return
+    lastResults = key
+    send({ type: 'anchors', results })
+  }
+
+  function showAnnotation(anchor: Anchor): void {
+    if (typeof anchor !== 'object' || anchor === null) return
+    const { node } = locate(documentAdapter, anchor)
+    if (!node) return
+    node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' })
+    overlay.mount()
+    flash = { element: node, until: performance.now() + FLASH_MS }
+    schedule()
+  }
+
   // --- drawing ------------------------------------------------------------
 
   function schedule(): void {
-    if (frame || !(inspecting || selected)) return
+    if (frame || !(inspecting || selected || flash)) return
     frame = requestAnimationFrame(draw)
   }
 
@@ -291,6 +380,13 @@ function start(): void {
         )
       } else {
         overlay.hideHover()
+      }
+    }
+    if (flash) {
+      if (performance.now() < flash.until && flash.element.isConnected) overlay.showFlash(toBox(flash.element.getBoundingClientRect()))
+      else {
+        flash = null
+        overlay.hideFlash()
       }
     }
     if (selected) {

@@ -11,6 +11,7 @@ import {
   withVariant,
   type ClassDraft,
 } from '../edit/model.ts'
+import type { ElementChange } from '../edit/model.ts'
 import type { EditOutcome, LastEdit, PanelRequest, SelectedLocation } from '../messages.ts'
 
 // Milestone 5: manual mode. Static classes and plain text are drafted here,
@@ -29,6 +30,7 @@ export function EditPanel({
   pageClasses,
   lastEdit,
   request,
+  onDraft,
 }: {
   tabId: number
   location: SelectedLocation
@@ -38,6 +40,8 @@ export function EditPanel({
   pageClasses: string[]
   lastEdit: LastEdit | null
   request: RequestFn
+  /** Hears the drafted change, so a request to the agent can carry it as the user's intent. */
+  onDraft?: (change: ElementChange | null) => void
 }) {
   const { classAttr, text } = location
   const [draft, setDraft] = useState<ClassDraft>(EMPTY_DRAFT)
@@ -52,6 +56,9 @@ export function EditPanel({
   const drafted = new Set([...draft.added, ...Object.values(draft.changes).flatMap((c) => (c.kind === 'replace' ? [c.to] : []))])
   const fromElsewhere = pageOnlyClasses(pageClasses, classAttr).filter((name) => !drafted.has(name))
   const raw = [...drafted].filter(isRawValue)
+
+  useEffect(() => onDraft?.(change), [change, onDraft])
+  useEffect(() => () => onDraft?.(null), [onDraft])
 
   // Show the draft on the page, a moment after the last change.
   useEffect(() => {
@@ -336,7 +343,7 @@ export function EditPanel({
       {problem && (
         <div className="flex flex-col gap-1 rounded-md bg-red-50 px-2 py-1.5 text-xs text-red-800">
           <p>{problem.message}</p>
-          {AGENT_REASONS.has(problem.reason) && <p className="text-red-700">Agent mode (next milestone) will take changes like this.</p>}
+          {AGENT_REASONS.has(problem.reason) && <p className="text-red-700">Describe it under Ask your agent below: the request carries this draft as your intent.</p>}
         </div>
       )}
 

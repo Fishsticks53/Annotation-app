@@ -287,6 +287,11 @@ function matchPseudo(element: FakeElement, name: string, arg: string | null): bo
       return siblings[siblings.length - 1] === element
     case 'only-child':
       return siblings.length === 1
+    case 'nth-of-type': {
+      // Plain numbers only, which is all the annotation anchors write.
+      if (!arg || !/^\d+$/.test(arg.trim())) throw new Error(`Unsupported :nth-of-type(${arg})`)
+      return siblings.filter((s) => s.tag === element.tag).indexOf(element) === Number(arg.trim()) - 1
+    }
     case 'root':
       return element.parent === null
     case 'disabled':

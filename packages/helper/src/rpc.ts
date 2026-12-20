@@ -13,6 +13,8 @@ export const RpcErrorCode = {
   ResolveFailed: -32010,
   /** An edit was refused or could not be written. `data.reason` says why. */
   EditFailed: -32020,
+  /** A queue call was refused. `data.reason` is a QueueErrorCode. */
+  QueueFailed: -32030,
 } as const
 
 export type RpcId = string | number | null
@@ -59,6 +61,11 @@ export function parseRequest(raw: string): RpcRequest {
 
 export function resultMessage(id: RpcId, result: unknown): string {
   return JSON.stringify({ jsonrpc: '2.0', id, result })
+}
+
+/** A JSON-RPC notification: no id, no reply expected. */
+export function notificationMessage(method: string, params: unknown): string {
+  return JSON.stringify({ jsonrpc: '2.0', method, params })
 }
 
 export function errorMessage(id: RpcId, error: RpcError): string {

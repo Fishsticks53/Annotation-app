@@ -3,14 +3,28 @@ import type { Grade } from '../content/layers.ts'
 import type { HelperHealth } from '../helper-client.ts'
 import { EMPTY_TAB_STATE, type ConnectionStatus, type PanelRequest, type Selection, type TabState } from '../messages.ts'
 import { EditPanel } from './EditPanel.tsx'
+import type { ElementChange } from '../edit/model.ts'
+import { Composer, QueuePanel } from './QueuePanel.tsx'
 import { StylePanel } from './StylePanel.tsx'
-import { useActiveTab, useWorker } from './useWorker.ts'
+import { useActiveTab, useWorker, type ActiveTab } from './useWorker.ts'
 
 // Side panel. Milestone 2 added pairing with the helper, milestone 3 the
 // picker and the selected element's source, milestone 4 the style panel,
-// milestone 5 manual class and text edits. Milestone 6 adds the queue.
+// milestone 5 manual class and text edits, milestone 6 the annotation queue.
 export function App() {
-  const { status, tabStates, request, rememberTab } = useWorker()
+  const { status, tabStates, queue, request, rememberTab } = useWorker()
+  const tab = useActiveTab()
+  const liveTab = tab?.inspectable ? tab : null
+  const queuePanel = (
+    <QueuePanel
+      view={queue}
+      tabId={liveTab?.id ?? null}
+      tabUrl={liveTab?.url}
+      tabState={liveTab ? (tabStates.get(liveTab.id) ?? EMPTY_TAB_STATE) : null}
+      offline={status.kind !== 'connected'}
+      request={request}
+    />
+  )
 
   return (
     <main className="flex min-h-screen flex-col gap-4 bg-white p-4 text-sm text-zinc-900">
@@ -34,6 +48,7 @@ export function App() {
           </div>
         </section>
       )}
+      {status.kind === 'offline' && queuePanel}
       {status.kind === 'connected' && (
         <>
           <section className="flex items-center justify-between rounded-lg border border-zinc-200 p-4">
@@ -45,7 +60,8 @@ export function App() {
               Unpair
             </Button>
           </section>
-          <Picker request={request} tabStates={tabStates} rememberTab={rememberTab} />
+          <Picker tab={tab} request={request} tabStates={tabStates} rememberTab={rememberTab} />
+          {queuePanel}
         </>
       )}
     </main>
@@ -150,11 +166,11 @@ function PairForm({ helpers, request }: { helpers: HelperHealth[]; request: Requ
 }
 
 function Picker({
+  tab,
   request,
   tabStates,
   rememberTab,
-}: Pick<ReturnType<typeof useWorker>, 'request' | 'tabStates' | 'rememberTab'>) {
-  const tab = useActiveTab()
+}: { tab: ActiveTab | null } & Pick<ReturnType<typeof useWorker>, 'request' | 'tabStates' | 'rememberTab'>) {
   if (!tab) return null
   if (!tab.inspectable) {
     return (
@@ -182,6 +198,7 @@ function TabPicker({
   rememberTab,
 }: { tabId: number; state: TabState } & Pick<ReturnType<typeof useWorker>, 'request' | 'rememberTab'>) {
   const [error, setError] = useState<string | null>(null)
+  const [draft, setDraft] = useState<ElementChange | null>(null)
 
   // Load the stored state when the panel opens or the active tab changes.
   useEffect(() => {
@@ -231,6 +248,16 @@ function TabPicker({
           instances={state.selection.element.instances}
           pageClasses={state.selection.styles?.classes.map((c) => c.name) ?? []}
           lastEdit={state.selection.lastEdit}
+          request={request}
+          onDraft={setDraft}
+        />
+      )}
+      {state.selection && (
+        <Composer
+          key={state.selection.pickedAt}
+          tabId={tabId}
+          selection={state.selection}
+          draft={state.selection.location?.grade === 'exact' && state.selection.element.ownStamp ? draft : null}
           request={request}
         />
       )}

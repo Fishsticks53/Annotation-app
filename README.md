@@ -2,7 +2,7 @@
 
 Click an element in a running React + Vite + Tailwind app, see exactly which Tailwind class or CSS rule set each style, then either save a class edit straight to the source file (manual mode) or hand a precise request to any coding agent (agent mode).
 
-This repo is at **milestone 5**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, and manual mode: static Tailwind class swaps and plain text edits written straight to the source file, with undo. The annotation queue comes next.
+This repo is at **milestone 6**: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, manual mode (static Tailwind class swaps and plain text edits written straight to the source file, with undo), and the annotation queue that agent mode hands to your coding agent. The CLI commands and skill file an agent uses to work through the queue come next.
 
 ## What's here
 
@@ -10,8 +10,8 @@ This repo is at **milestone 5**: the demo app, the dev-only Vite plugin that tag
 | --- | --- | --- |
 | `apps/demo` | React 19 + Vite 8 + Tailwind v4 pricing page built from shadcn-style components (`cn()`, `cva` variants) | Working |
 | `packages/vite-plugin` | Dev-only Vite plugin that stamps host JSX with `data-ann-loc="file:line:col"` | Working (milestone 1) |
-| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair` and the `resolve`, `relativize`, `applyEdit` and `undo` RPCs work (milestones 2, 4, 5); other commands are stubs (milestones 6, 7) |
-| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5) |
+| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair`, `list` and the `resolve`, `relativize`, `applyEdit`, `undo` and `queue.*` RPCs work (milestones 2, 4, 5, 6); `next`, `show`, `done`, `fail`, `watch` and `init` are stubs (milestone 7) |
+| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5); the annotation queue, with an offline copy (milestone 6) |
 
 The demo deliberately mixes the class forms the tool has to handle: plain string literals, a template literal, `cn()` with conditionals, and `cva` variants.
 
@@ -167,7 +167,27 @@ How often manual mode can write, measured with `pnpm --filter @annotate/helper r
 
 The few "none editable" elements are the shared, cva-built ones such as Button, which a page renders many times, so on screen the share is higher than in the source.
 
-Limits for now: picking from the Tailwind scale or theme colors (the spec's pickers) is not built yet; you type class names. Conflicting utilities are only tidied by swapping a chip, not by detecting that a new `p-6` clashes with `p-4`. Prettier with `prettier-plugin-tailwindcss` is not run after a write. Elements without their own stamp (grade **likely**) can't be edited by hand. Edits to a file an agent is working on are not blocked yet; that comes with the queue in milestone 6.
+Limits for now: picking from the Tailwind scale or theme colors (the spec's pickers) is not built yet; you type class names. Conflicting utilities are only tidied by swapping a chip, not by detecting that a new `p-6` clashes with `p-4`. Prettier with `prettier-plugin-tailwindcss` is not run after a write. Elements without their own stamp (grade **likely**) can't be edited by hand. Edits to a file an agent is working on are not blocked yet; agents can only claim annotations once the CLI lands in milestone 7.
+
+## Annotation queue (milestone 6)
+
+Agent mode starts here. Pick an element, type what should change under **Ask your agent** and press **Add to queue** (or Ctrl/Cmd+Enter). The annotation carries the request, the element's source location (checked by the helper against the file, never taken from the page), its text as quoted data, its state and breakpoint, every style with the class, variant, theme token and stylesheet behind it, and anything you drafted in **Edit in code** as the proposed change. Your coding agent picks it up through the CLI in milestone 7.
+
+- **Storage**: one JSON file per annotation in `.annotate/annotations/<id>.json`, in the payload format from the spec (`schema: "annotate/v1"`). `.annotate/` is in `.gitignore`. The helper reads the files on every call, so the queue is the same after a helper restart.
+- **No duplicates on retry**: the extension makes each annotation's id (a ULID) before the first send, and each change carries its own id too. If the reply is lost, the change waits and is sent again with the same id, and the helper sees it already has it.
+- **Status**: draft, open, in progress (claimed by an agent for 15 minutes; a lapsed claim goes back to open), done and failed. In the panel you can **Reopen** a done or failed annotation with a follow-up, and **Remove** any annotation.
+- **Helper offline**: the panel keeps showing the last list from `chrome.storage.local`. Reopen and remove still work and wait in an outbox, which is sent in order when the helper is back. A change the helper then refuses is shown with its reason.
+- **Routes**: each annotation is filed under the route it was made on (the path, plus a `#/…` hash-router path; the query is left out). The panel shows this page's annotations first and the others behind **Show N on other pages**. Single-page route changes are picked up from the tab's URL.
+- **Finding elements again**: each annotation keeps three anchors, the stamp, a tag path such as `#pricing > div:nth-of-type(2) > h3`, and a text fingerprint, tried in that order. The badge says **on page**, **moved** (only the text matched) or **lost**. The content script looks again whenever the page changes, so annotations show up after React renders, after a hot reload and after an edit shifts line numbers. **Show** scrolls to the element and outlines it.
+- The helper tells every paired window when the queue changes (`queueChanged`), so a second window or, later, an agent's work shows up without a refresh.
+
+`annotate list [--status open] [--json]` prints the queue, newest first. It asks the running helper, or reads the files when no helper runs.
+
+RPC methods: `queue.add` (idempotent by id), `queue.list` (`{ status? }`), `queue.update` (`{ id, update: { opId, action: "open" | "edit" | "reopen", text? } }`, idempotent by `opId`) and `queue.remove`.
+
+Checked by `packages/extension/test/demo-queue.test.ts`: every stamped element of the demo (over 80) is queued through the helper; after a reload, after an edit that shifts every line of `plan-card.tsx`, and after the helper restarts, all of them are found again and the list is unchanged, and a retried add writes nothing new. `queue-sync.test.ts` covers a lost reply, changes made while the helper is down, and a refused change against a real helper. These run in Node with React's server renderer, not in Chrome; the panel, the badges and **Show** have not been tried in a real browser yet.
+
+Not in this milestone: screenshots (the spec's default), several elements in one annotation (Shift+click), editing a request after adding it from the panel (the helper supports it), and pins drawn on the page.
 
 ## Build order
 
@@ -181,6 +201,6 @@ Source mapping comes first, because every later milestone depends on it.
 | 3 | Extension picker and panel shell (done) |
 | 4 | Style provenance (CSSOM) (done) |
 | 5 | Manual class and text edits (done) |
-| 6 | Annotation queue |
+| 6 | Annotation queue (done) |
 | 7 | CLI and skill file |
 | 8 | Owner-stack fallback |

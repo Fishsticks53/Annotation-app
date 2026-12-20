@@ -6,6 +6,8 @@ import type { ClassOp, ElementChange } from './edit/model.ts'
 import type { HelperHealth, ResolvedLocation } from './helper-client.ts'
 import type { Grade } from './content/layers.ts'
 import type { StyleReport } from './styles/report.ts'
+import type { Anchor, AnchorState } from './queue/anchors.ts'
+import type { ProposedChange, QueueView } from './queue/types.ts'
 
 export const PANEL_PORT = 'panel'
 
@@ -87,9 +89,16 @@ export interface EditPreview {
 export interface TabState {
   page: PageState
   selection: Selection | null
+  /** The page's route, which annotations are filed under. Null until the tab has been looked at. */
+  route: string | null
+  /** Whether each annotation made on this route was found on the page again, by annotation id. */
+  anchors: Record<string, AnchorState>
 }
 
-export const EMPTY_TAB_STATE: TabState = { page: { inspecting: false, frozen: false }, selection: null }
+export const EMPTY_TAB_STATE: TabState = { page: { inspecting: false, frozen: false }, selection: null, route: null, anchors: {} }
+
+/** The answer to a queue change. `sent` is false when it waits for the helper to come back. */
+export type QueueOutcome = { ok: true; id: string; sent: boolean } | { ok: false; message: string }
 
 export type PanelRequest =
   | { type: 'refresh' }
@@ -107,12 +116,27 @@ export type PanelRequest =
   | { type: 'undo'; tabId: number }
   /** Shows a drafted change on the page, or takes it back when preview is null. */
   | { type: 'preview'; tabId: number; preview: EditPreview | null }
+  /** Adds the selected element to the queue with the user's request. Answered with a QueueOutcome. */
+  | { type: 'queue-add'; tabId: number; text: string; proposed: ProposedChange[] }
+  /** Sends a done or failed annotation back to the queue with a follow-up. Answered with a QueueOutcome. */
+  | { type: 'queue-reopen'; id: string; text: string }
+  /** Answered with a QueueOutcome. */
+  | { type: 'queue-remove'; id: string }
+  /** Scrolls to an annotation's element and outlines it for a moment. */
+  | { type: 'queue-show'; tabId: number; id: string }
+  /** Looks for this route's annotations on the page again. */
+  | { type: 'queue-track'; tabId: number }
+  /** Sends waiting changes and reads the queue from the helper again. */
+  | { type: 'queue-sync' }
+  | { type: 'queue-dismiss' }
 
 export type PanelRequestMessage = PanelRequest & { requestId: number }
 
 export type WorkerMessage =
   | { type: 'status'; status: ConnectionStatus }
   | { type: 'tab-state'; tabId: number; state: TabState }
+  /** The queue for the paired project, or null when not paired. */
+  | { type: 'queue'; view: QueueView | null }
   | { type: 'reply'; requestId: number; ok: true; result?: unknown }
   | { type: 'reply'; requestId: number; ok: false; error: string }
 
@@ -124,8 +148,10 @@ export type ContentMessage =
   | { type: 'picked'; element: PickedElement; styles: StyleReport | null; stylesError: string | null }
   /** The selected element's styles, read again after a hover change, resize, CSS hot reload or a request. */
   | { type: 'styles'; pickId: number; styles: StyleReport | null; stylesError: string | null }
+  /** Whether each tracked annotation was found, sent whenever a result changes. */
+  | { type: 'anchors'; results: Record<string, AnchorState> }
 
-/** Service worker to content script. Each one is answered with the page's PageState. */
+/** Service worker to content script. Each one is answered with the page's PageState, except describe. */
 export type ContentCommand =
   | { type: 'set-inspect'; on: boolean }
   | { type: 'toggle-inspect' }
@@ -140,3 +166,9 @@ export type ContentCommand =
   /** Ends the preview. `restore` puts the page back; after a save the hot reload brings the real change instead. */
   | { type: 'end-preview'; restore: boolean }
   | { type: 'get-state' }
+  /** Answered with what an annotation needs about the selected element (queue/payload.ts Described), or null. */
+  | { type: 'describe' }
+  /** Looks for these annotations' elements now and whenever the page changes, and reports with an "anchors" message. */
+  | { type: 'track'; annotations: Array<{ id: string; anchor: Anchor }> }
+  /** Scrolls to the element an anchor finds and outlines it for a moment. */
+  | { type: 'show-annotation'; anchor: Anchor }
