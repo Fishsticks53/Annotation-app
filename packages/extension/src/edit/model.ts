@@ -42,7 +42,9 @@ export interface TextInfo {
 export const VARIANTS: ReadonlyArray<{ prefix: string; label: string }> = [
   { prefix: '', label: 'always' },
   { prefix: 'hover:', label: 'hover' },
-  { prefix: 'focus-visible:', label: 'focus' },
+  { prefix: 'focus:', label: 'focus' },
+  { prefix: 'focus-visible:', label: 'keyboard focus' },
+  { prefix: 'active:', label: 'pressed' },
   { prefix: 'sm:', label: 'sm and up' },
   { prefix: 'md:', label: 'md and up' },
   { prefix: 'lg:', label: 'lg and up' },

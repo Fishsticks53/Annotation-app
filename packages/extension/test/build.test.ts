@@ -52,4 +52,12 @@ describe('extension build', () => {
     ])
     assert.deepEqual(Object.keys(manifest.commands).sort(), ['toggle-freeze', 'toggle-inspect'])
   })
+
+  test('the permissions are the ones the extension uses, with debugger for state preview (milestone 10)', async () => {
+    const manifest = JSON.parse(await readFile(path.join(outDir, 'manifest.json'), 'utf8'))
+    assert.deepEqual(manifest.permissions, ['sidePanel', 'storage', 'scripting', 'debugger'])
+    // Chrome does not allow debugger as an optional permission, so it must not sit there.
+    assert.equal(manifest.optional_permissions, undefined)
+    assert.deepEqual(manifest.host_permissions, ['http://localhost/*', 'http://127.0.0.1/*'])
+  })
 })

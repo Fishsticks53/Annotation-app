@@ -5,6 +5,7 @@ import { EMPTY_TAB_STATE, type ConnectionStatus, type PanelRequest, type Selecti
 import { EditPanel } from './EditPanel.tsx'
 import type { ElementChange } from '../edit/model.ts'
 import { Composer, QueuePanel } from './QueuePanel.tsx'
+import { StatePreview } from './StatePreview.tsx'
 import { StylePanel } from './StylePanel.tsx'
 import { useActiveTab, useWorker, type ActiveTab } from './useWorker.ts'
 
@@ -12,7 +13,8 @@ import { useActiveTab, useWorker, type ActiveTab } from './useWorker.ts'
 // picker and the selected element's source, milestone 4 the style panel,
 // milestone 5 manual class and text edits, milestone 6 the annotation queue,
 // milestone 8 the usage site and shared-component warnings, milestone 9 the
-// scope picker and the check after each save.
+// scope picker and the check after each save, milestone 10 the opt-in state
+// preview that forces hover and focus through Chrome's debugger.
 export function App() {
   const { status, tabStates, queue, request, rememberTab } = useWorker()
   const tab = useActiveTab()
@@ -232,7 +234,8 @@ function TabPicker({
           </li>
           <li>
             <Key>F</Key> on the page or <Key>Alt+Shift+F</Key> freezes it, so menus and tooltips opened by scripts stay open.
-            Menus that open on CSS hover alone still close.
+            Menus that open on CSS hover alone still close; turn on state preview and force hover on the menu's trigger to hold
+            them open.
           </li>
           <li>
             <Key>Esc</Key> unfreezes, then stops picking.
@@ -241,6 +244,9 @@ function TabPicker({
         {error && <p className="text-red-700">{error}</p>}
       </section>
       <SelectionCard selection={state.selection} tabId={tabId} run={run} />
+      {(state.selection || state.force.on || state.force.message) && (
+        <StatePreview tabId={tabId} force={state.force} pickId={state.selection?.element.pickId ?? null} request={request} />
+      )}
       {state.selection?.location && state.selection.location.grade === 'exact' && state.selection.element.ownStamp && (
         <EditPanel
           // A new pick or a saved edit (new file hash, or a new edit at the usage site or in the theme) starts a fresh draft.
@@ -252,6 +258,7 @@ function TabPicker({
           styles={state.selection.styles}
           usageSite={state.selection.usage?.chain[0] ?? null}
           lastEdit={state.selection.lastEdit}
+          forcedStates={state.force.elements.find((e) => e.pickId === state.selection?.element.pickId)?.states ?? []}
           request={request}
           onDraft={setDraft}
         />

@@ -16,6 +16,7 @@ import { collapseLayers, hoverLabel, isTransparent, nextLayer, type Box, type La
 import { Overlay } from './overlay.ts'
 import { closestStamped, mapOwners, sanitizeProbe, viteBase, type ProbeResult } from './owners.ts'
 import { readStyles } from './provenance.ts'
+import { FORCE_ATTR, isToken } from '../force/states.ts'
 
 const STAMP_ATTR = 'data-ann-loc'
 /** Set on <html> while picking, so the Vite plugin's Alt+click logger steps aside. */
@@ -31,6 +32,8 @@ const FLASH_MS = 1600
 const VERIFY_TIMEOUT_MS = 6000
 const VERIFY_INTERVAL_MS = 150
 const VERIFY_SETTLE_MS = 1500
+/** Forced elements are looked for again this long after the page stops changing. */
+const FORCE_CHECK_DEBOUNCE_MS = 100
 
 type Flagged = typeof globalThis & { [LOADED_FLAG]?: boolean }
 
@@ -74,6 +77,13 @@ function start(): void {
   let trackTimer: ReturnType<typeof setTimeout> | null = null
   const trackObserver = new MutationObserver(() => scheduleTrack())
   let flash: { element: Element; until: number } | null = null
+
+  // State preview: elements marked with a token so the debugger can find them.
+  // A hot reload can replace a marked element; the new one is found by its
+  // stamp, marked again, and the service worker sets its states again.
+  const forceMarks = new Map<string, { element: Element; stamp: string | null; nth: number }>()
+  let forceTimer: ReturnType<typeof setTimeout> | null = null
+  const forceObserver = new MutationObserver(() => scheduleForceCheck())
 
   const state = (): PageState => ({ inspecting, frozen })
 
@@ -125,6 +135,18 @@ function start(): void {
       case 'verify-edit':
         void verifyEdit(message.expect).then(sendResponse, () => sendResponse(null))
         return true
+      case 'force-mark':
+        sendResponse(markForced(message.token))
+        return
+      case 'force-which': {
+        const element = currentSelected()
+        const token = element?.getAttribute(FORCE_ATTR) ?? null
+        sendResponse(token && forceMarks.get(token)?.element === element ? token : null)
+        return
+      }
+      case 'force-unmark':
+        unmarkForced(Array.isArray(message.tokens) ? message.tokens : null)
+        break
       default:
         return
     }
@@ -498,6 +520,52 @@ function start(): void {
     overlay.mount()
     flash = { element: node, until: performance.now() + FLASH_MS }
     schedule()
+  }
+
+  // --- state preview ------------------------------------------------------
+
+  function markForced(token: unknown): { tag: string; stamp: string | null } | null {
+    const element = currentSelected()
+    if (!selected || !element || !isToken(token)) return null
+    // One token per element: a new mark on the same element replaces the old one.
+    for (const [old, mark] of forceMarks) if (mark.element === element) forceMarks.delete(old)
+    element.setAttribute(FORCE_ATTR, token)
+    const stamp = element.getAttribute(STAMP_ATTR)
+    forceMarks.set(token, { element, stamp, nth: stamp ? sameStampIndex(element, stamp) : 0 })
+    forceObserver.disconnect()
+    forceObserver.observe(document.documentElement, { childList: true, subtree: true })
+    return { tag: element.tagName.toLowerCase(), stamp }
+  }
+
+  function unmarkForced(tokens: unknown[] | null): void {
+    for (const [token, mark] of [...forceMarks]) {
+      if (tokens && !tokens.includes(token)) continue
+      if (mark.element.getAttribute(FORCE_ATTR) === token) mark.element.removeAttribute(FORCE_ATTR)
+      forceMarks.delete(token)
+    }
+    if (forceMarks.size === 0) forceObserver.disconnect()
+  }
+
+  function scheduleForceCheck(): void {
+    if (forceTimer) clearTimeout(forceTimer)
+    forceTimer = setTimeout(() => {
+      forceTimer = null
+      checkForced()
+    }, FORCE_CHECK_DEBOUNCE_MS)
+  }
+
+  /** Follows marked elements that a hot reload replaced, and asks for their states to be set again. */
+  function checkForced(): void {
+    let moved = false
+    for (const [token, mark] of forceMarks) {
+      if (mark.element.isConnected && mark.element.getAttribute(FORCE_ATTR) === token) continue
+      const again = mark.stamp ? document.querySelectorAll(`[${STAMP_ATTR}="${CSS.escape(mark.stamp)}"]`)[mark.nth] : undefined
+      if (!again) continue
+      again.setAttribute(FORCE_ATTR, token)
+      mark.element = again
+      moved = true
+    }
+    if (moved) send({ type: 'force-moved' })
   }
 
   // --- drawing ------------------------------------------------------------

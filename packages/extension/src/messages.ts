@@ -11,6 +11,7 @@ import type { Grade } from './content/layers.ts'
 import type { StyleReport } from './styles/report.ts'
 import type { Anchor, AnchorState } from './queue/anchors.ts'
 import type { ProposedChange, QueueView } from './queue/types.ts'
+import { FORCE_OFF, type ForceableState, type ForceState } from './force/states.ts'
 
 export const PANEL_PORT = 'panel'
 
@@ -125,9 +126,11 @@ export interface TabState {
   route: string | null
   /** Whether each annotation made on this route was found on the page again, by annotation id. */
   anchors: Record<string, AnchorState>
+  /** State preview: whether Chrome's debugger is attached, and which elements have forced states. */
+  force: ForceState
 }
 
-export const EMPTY_TAB_STATE: TabState = { page: { inspecting: false, frozen: false }, selection: null, route: null, anchors: {} }
+export const EMPTY_TAB_STATE: TabState = { page: { inspecting: false, frozen: false }, selection: null, route: null, anchors: {}, force: FORCE_OFF }
 
 /** The answer to a queue change. `sent` is false when it waits for the helper to come back. */
 export type QueueOutcome = { ok: true; id: string; sent: boolean } | { ok: false; message: string }
@@ -177,6 +180,14 @@ export type PanelRequest =
   /** Sends waiting changes and reads the queue from the helper again. */
   | { type: 'queue-sync' }
   | { type: 'queue-dismiss' }
+  /** Attaches Chrome's debugger to the tab so states can be forced. Chrome shows its warning bar while attached. */
+  | { type: 'force-start'; tabId: number }
+  /** Clears every forced state and detaches the debugger. */
+  | { type: 'force-stop'; tabId: number }
+  /** Forces a state on the selected element, or stops forcing it. */
+  | { type: 'force-state'; tabId: number; state: ForceableState; on: boolean }
+  /** Stops forcing every state on one element, by its token. */
+  | { type: 'force-clear'; tabId: number; token: string }
 
 export type PanelRequestMessage = PanelRequest & { requestId: number }
 
@@ -200,6 +211,8 @@ export type ContentMessage =
   | { type: 'styles'; pickId: number; styles: StyleReport | null; stylesError: string | null }
   /** Whether each tracked annotation was found, sent whenever a result changes. */
   | { type: 'anchors'; results: Record<string, AnchorState> }
+  /** A forced element was replaced by a hot reload and the new one carries its token, so its states need setting again. */
+  | { type: 'force-moved' }
 
 /** Service worker to content script. Each one is answered with the page's PageState, except describe. */
 export type ContentCommand =
@@ -224,3 +237,9 @@ export type ContentCommand =
   | { type: 'show-annotation'; anchor: Anchor }
   /** Reads the selected element again until it shows the expectation or time runs out. Answered with a VerifyResult. */
   | { type: 'verify-edit'; expect: VerifyExpectation }
+  /** Marks the selected element with a state preview token. Answered with { tag, stamp } or null when nothing is selected. */
+  | { type: 'force-mark'; token: string }
+  /** Takes state preview tokens off the page. With no tokens, takes all of them off. */
+  | { type: 'force-unmark'; tokens?: string[] }
+  /** Answered with the state preview token on the selected element, or null. */
+  | { type: 'force-which' }
