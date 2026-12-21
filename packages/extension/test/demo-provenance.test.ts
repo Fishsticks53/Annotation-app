@@ -536,6 +536,14 @@ describe('style provenance on the demo app (milestone 4 check)', () => {
     check(report(button)('background-color'), { tw: 'hover:bg-brand-700', tokens: ['--color-brand-700'], overridden: ['bg-brand-600', 'button'] }, 'hovered button')
   })
 
+  test('with keyboard focus forced by state preview, focus-visible: classes win on the input', () => {
+    const { find, report } = setup()
+    const input = find('src/components/ui/input.tsx:6')
+    input.states.add(':focus-visible')
+    input.states.add(':focus')
+    check(report(input)('outline-width'), { tw: 'focus-visible:outline-2' }, 'focused input')
+  })
+
   test('every Tailwind winner on every stamped element names a class the element (or its ancestor) has', () => {
     const { stamped, engine, view } = setup()
     let checked = 0

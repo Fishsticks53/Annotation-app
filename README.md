@@ -2,7 +2,7 @@
 
 Click an element in a running React + Vite + Tailwind app, see exactly which Tailwind class or CSS rule set each style, then either save a class edit straight to the source file (manual mode) or hand a precise request to any coding agent (agent mode).
 
-This repo is at **milestone 9**, the first of v1.x. v1 (milestones 0 to 8) brought the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, manual mode (static Tailwind class swaps and plain text edits written straight to the source file, with undo), the annotation queue that agent mode hands to your coding agent, the CLI commands and skill file your agent uses to work through it, and the usage site and shared-component warning for elements inside components used in more than one place. Milestone 9 adds the scope picker (save an edit to this use, the component, or a theme token) and a check after every save that reads the element again and compares it with what you asked for.
+This repo is at **milestone 10**, which finishes v1.x. v1 (milestones 0 to 8) brought the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, manual mode (static Tailwind class swaps and plain text edits written straight to the source file, with undo), the annotation queue that agent mode hands to your coding agent, the CLI commands and skill file your agent uses to work through it, and the usage site and shared-component warning for elements inside components used in more than one place. Milestone 9 adds the scope picker (save an edit to this use, the component, or a theme token) and a check after every save that reads the element again and compares it with what you asked for. Milestone 10 adds state preview, an opt-in mode that uses Chrome's debugger to force hover, focus or pressed on an element so you can see and edit those styles.
 
 ## What's here
 
@@ -11,7 +11,7 @@ This repo is at **milestone 9**, the first of v1.x. v1 (milestones 0 to 8) broug
 | `apps/demo` | React 19 + Vite 8 + Tailwind v4 pricing page built from shadcn-style components (`cn()`, `cva` variants) | Working |
 | `packages/vite-plugin` | Dev-only Vite plugin that stamps host JSX with `data-ann-loc="file:line:col"` | Working (milestone 1) |
 | `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair`, `list` and the `resolve`, `relativize`, `applyEdit`, `undo` and `queue.*` RPCs (milestones 2, 4, 5, 6); `init`, `next`, `show`, `done`, `fail` and `watch` plus the agent skill file (milestone 7); the `usage` RPC and shared-component counts (milestone 8); `usageTarget`, `applyEdit` at a usage site, `theme.lookup` and `applyTokenEdit` (milestone 9) |
-| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5); the annotation queue, with an offline copy (milestone 6); a main-world reader for React's owner stack, the usage site and the shared-component warning (milestone 8); the scope picker, theme token editor and the check after saving (milestone 9) |
+| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5); the annotation queue, with an offline copy (milestone 6); a main-world reader for React's owner stack, the usage site and the shared-component warning (milestone 8); the scope picker, theme token editor and the check after saving (milestone 9); state preview through Chrome's debugger (milestone 10) |
 
 The demo deliberately mixes the class forms the tool has to handle: plain string literals, a template literal, `cn()` with conditionals, and `cva` variants.
 
@@ -280,6 +280,29 @@ Checked by `packages/helper/test/scope.test.ts` (className forwarding, usage-sit
 
 Limits for now: a component that passes `className` under another name, or behind a renamed destructure (`className: cls`), is not recognised as forwarding it. A usage site that is itself inside a `.map()` changes every element that map renders. Token edits save one stylesheet at a time. Agent mode does not run the check yet when an agent marks an annotation done.
 
+## State preview (milestone 10)
+
+By default the style panel reads stylesheets itself (milestone 4), which needs no extra permission but can't make the page act as if an element were hovered or focused: rules for those states are listed as waiting on the state. State preview is the opt-in way round that, using Chrome's DevTools Protocol.
+
+**Try it:**
+
+1. Pick an element, such as the **Get started** button.
+2. In the **State preview** card, choose **Turn on**. Chrome attaches its debugger to the tab and shows a bar in every window saying Annotate is debugging the browser.
+3. Choose **hover**, **focus**, **keyboard focus** or **pressed**. The element takes on that state through `CSS.forcePseudoState`: the page shows it, and the style panel reads it again, so `hover:bg-brand-700` now wins and `bg-brand-600` shows as overridden.
+4. Edit as usual. While a state is forced, **Add a class** starts on that state's variant (`hover:`, `focus:`, `focus-visible:` or `active:`), and swapping a chip such as `hover:bg-brand-700` previews on the forced element. After **Save**, the hot reload brings Tailwind's CSS for the new class and the element is still forced, so the result and the check after saving show it in that state.
+5. **Turn off** clears every forced state and detaches the debugger, which removes Chrome's bar.
+
+Details:
+
+- A forced state stays on the element until you turn it off, even when you pick something else. Up to 5 elements can be forced at once and are listed with **Clear**. That is how you reach a menu that opens on CSS hover alone: force **hover** on its trigger, then pick inside the menu (freeze alone can't hold those open).
+- The content script marks each forced element with a random `data-ann-force` token, and the service worker finds it with `DOM.querySelector` on that token. When a hot reload replaces a forced element, the content script finds the new one by its stamp, marks it again and the states are set again. A page reload clears the forced elements; the debugger stays attached.
+- Pressing **Cancel** on Chrome's bar, or opening DevTools on the tab, ends the session. The card turns off and says why. If DevTools is already open on the tab, Chrome refuses to attach and the card says to close it.
+- Nothing calls `chrome.debugger` until you choose **Turn on**, and the mode is per tab. Chrome does not allow `debugger` as an optional permission, so an extension that offers this has to list it in its manifest; see the pull request for how this build handles that.
+
+Checked by `packages/extension/test/force.test.ts` (tokens, the variant each state offers, turning states on and off, the 5-element limit, reading stored state back, Chrome's error and detach messages, and the DevTools Protocol calls against a stand-in debugger: attach then `DOM.enable` and `CSS.enable`, a failed start detaching again, finding elements by token, clearing states, reading the document again when node ids go stale, and calls after Chrome detached) and a new case in `demo-provenance.test.ts` (with keyboard focus on the email input, `focus-visible:outline-2` wins). Not checked yet: anything in a real Chrome, including that `element.matches(':hover')` sees a state forced through the debugger (the style panel relies on it), the content script's marks after a hot reload, the side panel card, and Windows.
+
+Limits for now: the cascade still comes from the stylesheet reader, not from `CSS.getMatchedStylesForNode`. Only the top frame is handled. A new class previews only if Tailwind already has CSS for it somewhere in the project; otherwise it shows after **Save**.
+
 ## Build order
 
 Source mapping comes first, because every later milestone depends on it.
@@ -296,6 +319,6 @@ Source mapping comes first, because every later milestone depends on it.
 | 7 | CLI and skill file (done) |
 | 8 | Owner-stack fallback (done) |
 | 9 | Scope picker and verify-after-edit (done) |
-| 10 | Optional DevTools Protocol mode |
+| 10 | Optional DevTools Protocol mode (done) |
 | 11 | MCP in Code Mode |
 | 12 | Plain CSS and CSS Modules, then Next.js |

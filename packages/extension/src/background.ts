@@ -17,6 +17,19 @@ import {
   type UsageTarget,
 } from './helper-client.ts'
 import { sanitizeExpectation, sanitizeVerifyResult } from './edit/verify-sanitize.ts'
+import { StateForcer } from './force/cdp.ts'
+import {
+  FORCE_OFF,
+  MAX_FORCED,
+  attachErrorMessage,
+  detachMessage,
+  isForceableState,
+  isToken,
+  newToken,
+  sanitizeForceState,
+  toggleState,
+  type ForcedElement,
+} from './force/states.ts'
 import type { VerifyExpectation } from './edit/verify.ts'
 import { gradeFor } from './content/layers.ts'
 import type { OwnerCandidate } from './content/owners.ts'
@@ -163,6 +176,18 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
         if (pairing) broadcastQueue(await queueSync.dismissFailures(pairing.projectId))
         return reply({ ok: true })
       }
+      case 'force-start':
+        await serialForce(() => startForce(message.tabId))
+        return reply({ ok: true })
+      case 'force-stop':
+        await serialForce(() => stopForce(message.tabId, null))
+        return reply({ ok: true })
+      case 'force-state':
+        await serialForce(() => forceState(message.tabId, message.state, message.on))
+        return reply({ ok: true })
+      case 'force-clear':
+        await serialForce(() => clearForced(message.tabId, message.token))
+        return reply({ ok: true })
     }
   } catch (error) {
     reply({ ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -301,8 +326,10 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
   switch (raw?.type) {
     case 'page-ready':
       // A new page in the tab: the old selection pointed at elements that are gone.
+      // The debugger stays attached across a reload, but the forced elements are gone too.
       earlyOwners.delete(tabId)
-      await writeTab(tabId, EMPTY_TAB_STATE)
+      forcer.forget(tabId)
+      await writeTab(tabId, { ...EMPTY_TAB_STATE, force: { ...(await readTab(tabId)).force, elements: [] } })
       await trackTab(tabId)
       return
     case 'page-state': {
@@ -317,6 +344,7 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
       const early = earlyOwners.get(tabId)
       earlyOwners.delete(tabId)
       if (element && early?.pickId === element.pickId) await resolveUsage(tabId, element.pickId, early.owners)
+      if (element) await serialForce(() => adoptForced(tabId, element.pickId)).catch(() => {})
       return
     }
     case 'owners': {
@@ -333,6 +361,9 @@ async function onContentMessage(tabId: number, raw: ContentMessage): Promise<voi
       if (JSON.stringify(results) !== JSON.stringify(current.anchors)) await writeTab(tabId, { ...current, anchors: results })
       return
     }
+    case 'force-moved':
+      await serialForce(() => reapplyForced(tabId))
+      return
     case 'styles': {
       const update = await checkedStyles(raw.styles, raw.stylesError)
       const current = await readTab(tabId)
@@ -362,6 +393,7 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  forcer.forget(tabId)
   tabStates.delete(tabId)
   earlyOwners.delete(tabId)
   void chrome.storage.session.remove(tabKey(tabId))
@@ -846,6 +878,148 @@ async function commandTab(tabId: number, message: ContentCommand): Promise<PageS
   return page
 }
 
+// --- state preview (milestone 10) -------------------------------------------
+//
+// Opt-in: nothing touches chrome.debugger until the user turns state preview
+// on for a tab in the side panel. While attached, Chrome shows its warning bar
+// in every window; Cancel on that bar, or opening DevTools on the tab, ends
+// the session and lands in onDetach below.
+
+const forcer = new StateForcer({
+  attach: (tabId) => chrome.debugger.attach({ tabId }, '1.3'),
+  detach: (tabId) => chrome.debugger.detach({ tabId }),
+  send: (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params),
+})
+let forceQueue: Promise<unknown> = Promise.resolve()
+
+/** Runs state preview changes one at a time, so two quick clicks never interleave their debugger calls. */
+function serialForce<T>(run: () => Promise<T>): Promise<T> {
+  const next = forceQueue.then(run, run)
+  forceQueue = next.catch(() => {})
+  return next
+}
+
+function hasDebugger(): boolean {
+  return typeof chrome.debugger?.attach === 'function'
+}
+
+if (hasDebugger()) {
+  chrome.debugger.onDetach.addListener((source, reason) => {
+    const tabId = source.tabId
+    if (tabId === undefined) return
+    forcer.forget(tabId)
+    void serialForce(async () => {
+      const current = await readTab(tabId)
+      if (!current.force.on) return // our own stop, already recorded
+      await writeTab(tabId, { ...current, force: { ...FORCE_OFF, message: detachMessage(reason) } })
+      await askTab(tabId, { type: 'force-unmark' }).catch(() => {})
+      await askTab(tabId, { type: 'read-styles' }).catch(() => {})
+    }).catch(() => {})
+  })
+  chrome.debugger.onEvent.addListener((source, method) => {
+    // The page loaded a new document: node ids from the old one are no good.
+    if (source.tabId !== undefined && method === 'DOM.documentUpdated') forcer.forget(source.tabId)
+  })
+}
+
+async function startForce(tabId: number): Promise<void> {
+  if (!hasDebugger()) {
+    throw new Error("This build of the extension does not have Chrome's debugger permission, so state preview is not available.")
+  }
+  const tab = await chrome.tabs.get(tabId)
+  if (!isInspectableUrl(tab.url)) throw new Error('Annotate works on pages served from localhost or 127.0.0.1.')
+  if ((await readTab(tabId)).force.on) return
+  try {
+    await forcer.start(tabId)
+  } catch (error) {
+    await writeTab(tabId, { ...(await readTab(tabId)), force: { ...FORCE_OFF, message: attachErrorMessage(error) } })
+    return
+  }
+  await writeTab(tabId, { ...(await readTab(tabId)), force: { on: true, message: null, elements: [] } })
+}
+
+/** Clears every forced state, takes the marks off the page and detaches. `message` says why, when the user did not ask. */
+async function stopForce(tabId: number, message: string | null): Promise<void> {
+  const current = await readTab(tabId)
+  const tokens = current.force.elements.map((e) => e.token)
+  // Recorded first, so the detach event that may follow is not taken for Chrome ending the session.
+  await writeTab(tabId, { ...current, force: { ...FORCE_OFF, message } })
+  if (current.force.on && tokens.length > 0) await forcer.apply(tabId, [], tokens).catch(() => {})
+  await forcer.stop(tabId).catch(() => {})
+  await askTab(tabId, { type: 'force-unmark' }).catch(() => {})
+  await askTab(tabId, { type: 'read-styles' }).catch(() => {})
+}
+
+/** Forces a state on the selected element, or stops forcing it. */
+async function forceState(tabId: number, state: unknown, on: unknown): Promise<void> {
+  if (!isForceableState(state)) throw new Error('Unknown state.')
+  const current = await readTab(tabId)
+  if (!current.force.on) throw new Error('Turn state preview on first.')
+  const selection = current.selection
+  if (!selection) throw new Error('Pick an element first.')
+
+  let token: string | null = null
+  const result = toggleState(current.force.elements, selection.element.pickId, state, on === true, () => {
+    token = newToken()
+    return { token, tag: selection.element.tag, stamp: selection.element.ownStamp ? selection.element.stamp : null }
+  })
+  if (result.full) throw new Error(`State preview holds ${MAX_FORCED} elements at a time. Clear one first.`)
+  if (token) {
+    const mark = await askTab(tabId, { type: 'force-mark', token })
+    if (!mark || typeof mark !== 'object') throw new Error('The selected element is no longer on the page.')
+  }
+  const cleared = result.removed ? [result.removed.token] : []
+  await applyForced(tabId, result.elements, cleared)
+  if (cleared.length > 0) await askTab(tabId, { type: 'force-unmark', tokens: cleared }).catch(() => {})
+}
+
+async function clearForced(tabId: number, token: unknown): Promise<void> {
+  if (!isToken(token)) throw new Error('Unknown element.')
+  const current = await readTab(tabId)
+  if (!current.force.elements.some((e) => e.token === token)) return
+  await applyForced(
+    tabId,
+    current.force.elements.filter((e) => e.token !== token),
+    [token],
+  )
+  await askTab(tabId, { type: 'force-unmark', tokens: [token] }).catch(() => {})
+}
+
+/** Picking an element that already has forced states makes it the selected one in the state preview card again. */
+async function adoptForced(tabId: number, pickId: number): Promise<void> {
+  const current = await readTab(tabId)
+  if (!current.force.on || current.force.elements.length === 0) return
+  const token = await askTab(tabId, { type: 'force-which' }).catch(() => null)
+  if (!isToken(token)) return
+  const elements = current.force.elements.map((e) => (e.token === token ? { ...e, pickId } : e))
+  const latest = await readTab(tabId)
+  await writeTab(tabId, { ...latest, force: { ...latest.force, elements } })
+}
+
+async function reapplyForced(tabId: number): Promise<void> {
+  const current = await readTab(tabId)
+  if (current.force.on && current.force.elements.length > 0) await applyForced(tabId, current.force.elements, [])
+}
+
+/**
+ * Sets the forced states of every listed element through the debugger, drops
+ * the ones no longer on the page, stores the list and has the styles read again.
+ */
+async function applyForced(tabId: number, elements: ForcedElement[], cleared: string[]): Promise<void> {
+  let kept = elements
+  try {
+    const result = await forcer.apply(tabId, elements, cleared)
+    if (result.missing.length > 0) kept = elements.filter((e) => !result.missing.includes(e.token))
+  } catch (error) {
+    // The session ended under us (for example the service worker slept through a detach).
+    await stopForce(tabId, attachErrorMessage(error))
+    throw new Error(attachErrorMessage(error))
+  }
+  const current = await readTab(tabId)
+  await writeTab(tabId, { ...current, force: { ...current.force, elements: kept } })
+  await askTab(tabId, { type: 'read-styles' }).catch(() => {})
+}
+
 // Per-tab state lives in chrome.storage.session, so it outlasts the service
 // worker being stopped and is cleared when the browser closes. The map is a
 // cache in front of it; writes go through a queue so updates never interleave.
@@ -862,7 +1036,7 @@ async function readTab(tabId: number): Promise<TabState> {
   if (cached) return cached
   const stored = (await chrome.storage.session.get(tabKey(tabId)))[tabKey(tabId)] as Partial<TabState> | undefined
   // A state stored by an older version may lack newer fields.
-  const state: TabState = { ...EMPTY_TAB_STATE, ...stored }
+  const state: TabState = { ...EMPTY_TAB_STATE, ...stored, force: sanitizeForceState(stored?.force) }
   tabStates.set(tabId, state)
   return state
 }

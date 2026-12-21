@@ -24,6 +24,7 @@ import {
   type TokenRow,
 } from '../edit/scope.ts'
 import { saveWarning } from '../edit/shared.ts'
+import { variantFor } from '../force/states.ts'
 import { classExpectation, usageExpectation, type VerifyExpectation } from '../edit/verify.ts'
 import type { TokenLookup, UsageSite, UsageTarget } from '../helper-client.ts'
 import type { EditOutcome, EditPreview, LastEdit, PanelRequest, SelectedLocation, UsageTargetRef } from '../messages.ts'
@@ -51,6 +52,7 @@ export function EditPanel({
   styles,
   usageSite,
   lastEdit,
+  forcedStates = [],
   request,
   onDraft,
 }: {
@@ -65,6 +67,8 @@ export function EditPanel({
   /** The checked usage site: where the component this element is in was rendered. */
   usageSite: UsageSite | null
   lastEdit: LastEdit | null
+  /** States forced on this element by state preview. A new class defaults to the matching variant. */
+  forcedStates?: readonly string[]
   request: RequestFn
   /** Hears the drafted change, so a request to the agent can carry it as the user's intent. */
   onDraft?: (change: ElementChange | null) => void
@@ -74,7 +78,14 @@ export function EditPanel({
   const [tokenDraft, setTokenDraft] = useState<Record<string, string>>({})
   const [chosen, setChosen] = useState<EditScope | null>(null)
   const [editing, setEditing] = useState<{ name: string; value: string } | null>(null)
-  const [adding, setAdding] = useState({ value: '', variant: '' })
+  const [adding, setAdding] = useState(() => ({ value: '', variant: variantFor(forcedStates) }))
+  // Forcing a state while the panel is open switches a new class to that state's variant.
+  const forcedKey = forcedStates.join(' ')
+  const [seenForced, setSeenForced] = useState(forcedKey)
+  if (seenForced !== forcedKey) {
+    setSeenForced(forcedKey)
+    setAdding({ ...adding, variant: variantFor(forcedStates) })
+  }
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<{ reason: string; message: string } | null>(null)
