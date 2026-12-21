@@ -11,7 +11,8 @@ import { useActiveTab, useWorker, type ActiveTab } from './useWorker.ts'
 // Side panel. Milestone 2 added pairing with the helper, milestone 3 the
 // picker and the selected element's source, milestone 4 the style panel,
 // milestone 5 manual class and text edits, milestone 6 the annotation queue,
-// milestone 8 the usage site and shared-component warnings.
+// milestone 8 the usage site and shared-component warnings, milestone 9 the
+// scope picker and the check after each save.
 export function App() {
   const { status, tabStates, queue, request, rememberTab } = useWorker()
   const tab = useActiveTab()
@@ -242,12 +243,14 @@ function TabPicker({
       <SelectionCard selection={state.selection} tabId={tabId} run={run} />
       {state.selection?.location && state.selection.location.grade === 'exact' && state.selection.element.ownStamp && (
         <EditPanel
-          // A new pick or a saved edit (new file hash) starts a fresh draft.
-          key={`${state.selection.pickedAt}:${state.selection.location.fileHash}`}
+          // A new pick or a saved edit (new file hash, or a new edit at the usage site or in the theme) starts a fresh draft.
+          key={`${state.selection.pickedAt}:${state.selection.location.fileHash}:${state.selection.lastEdit?.id ?? ''}`}
           tabId={tabId}
           location={state.selection.location}
           instances={state.selection.element.instances}
           pageClasses={state.selection.styles?.classes.map((c) => c.name) ?? []}
+          styles={state.selection.styles}
+          usageSite={state.selection.usage?.chain[0] ?? null}
           lastEdit={state.selection.lastEdit}
           request={request}
           onDraft={setDraft}

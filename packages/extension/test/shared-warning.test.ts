@@ -20,7 +20,7 @@ describe('saveWarning', () => {
     const warning = saveWarning({ ...location, sharedUse: shared(4) }, 1)
     assert.ok(warning)
     assert.match(warning.notice, /^This edit changes every Button\. It is rendered in 4 places in your code/)
-    assert.match(warning.confirm, /ask your agent below to change only this use/)
+    assert.match(warning.confirm, /choose This use above to change only this one/)
     assert.equal(warning.saveLabel, 'Save to every Button')
     assert.match(saveWarning({ ...location, sharedUse: shared(21, { truncated: true }) }, 3)!.notice, /21 or more places.*This page alone shows 3/)
   })

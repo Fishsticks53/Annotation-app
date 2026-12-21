@@ -55,6 +55,7 @@ export type ResolveErrorCode =
   | 'too-large'
   | 'parse-error'
   | 'stale'
+  | 'not-usage'
 
 export class ResolveError extends Error {
   readonly code: ResolveErrorCode
@@ -68,6 +69,10 @@ export class ResolveError extends Error {
 const MAX_STAMP_LENGTH = 1024
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 const JSX_FILE = /\.[jt]sx$/i
+const CSS_FILE = /\.css$/i
+
+/** Which files a path check accepts: JSX sources (stamps, usage sites) or stylesheets (theme tokens). */
+export type ProjectFileKind = 'jsx' | 'css'
 
 /** Splits `src/App.tsx:12:5` into its parts. The path may itself contain colons. */
 export function parseStamp(stamp: unknown): { file: string; line: number; column: number } {
@@ -164,8 +169,12 @@ export async function locateStamp(
  * project after symlinks, a .tsx or .jsx file outside node_modules, at most
  * 2 MB. Returns the real path and the path relative to the project.
  */
-export async function checkProjectFile(realRoot: string, file: string): Promise<{ realFile: string; file: string }> {
-  checkRelativePath(file)
+export async function checkProjectFile(
+  realRoot: string,
+  file: string,
+  kind: ProjectFileKind = 'jsx',
+): Promise<{ realFile: string; file: string }> {
+  checkRelativePath(file, kind)
   let realFile: string
   try {
     realFile = await realpath(path.resolve(realRoot, file))
@@ -178,7 +187,7 @@ export async function checkProjectFile(realRoot: string, file: string): Promise<
     throw new ResolveError('outside-project', `${file} resolves to a file outside the project`)
   }
   const relativePosix = relative.split(path.sep).join('/')
-  checkRelativePath(relativePosix)
+  checkRelativePath(relativePosix, kind)
 
   const info = await stat(realFile)
   if (!info.isFile()) throw new ResolveError('not-found', `${file} is not a file`)
@@ -190,7 +199,7 @@ export function hashText(code: string): string {
   return createHash('sha256').update(code).digest('hex')
 }
 
-function checkRelativePath(file: string): void {
+function checkRelativePath(file: string, kind: ProjectFileKind = 'jsx'): void {
   if (file.includes('\0') || file.includes('\\') || path.posix.isAbsolute(file) || /^[a-z]:/i.test(file)) {
     throw new ResolveError('not-allowed', 'Stamps must hold a project-relative path with forward slashes')
   }
@@ -201,5 +210,7 @@ function checkRelativePath(file: string): void {
   if (segments.includes('node_modules')) {
     throw new ResolveError('not-allowed', 'Files inside node_modules are never resolved')
   }
-  if (!JSX_FILE.test(file)) throw new ResolveError('not-allowed', 'Only .tsx and .jsx files can be resolved')
+  if (kind === 'css') {
+    if (!CSS_FILE.test(file)) throw new ResolveError('not-allowed', 'Only .css files hold theme tokens')
+  } else if (!JSX_FILE.test(file)) throw new ResolveError('not-allowed', 'Only .tsx and .jsx files can be resolved')
 }

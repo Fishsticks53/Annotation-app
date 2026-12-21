@@ -37,6 +37,14 @@ export interface ClassAttrInfo {
   addRefusal: string | null
   /** A `{...props}` spread comes after className and may replace it. */
   spreadAfter: boolean
+  /**
+   * The className reads a `className` prop (`cn(base, className)`,
+   * `className={className}`, `props.className`), so classes set where the
+   * component is used reach this element. Only that name is recognised.
+   */
+  forwardsClassName: boolean
+  /** The forwarded prop goes through tailwind-merge (`cn` or `twMerge`), so a class set at the usage site replaces a clashing one here. */
+  mergesClassName: boolean
 }
 
 /** The element's text, when it is a plain JSX text child. */
@@ -287,6 +295,7 @@ function classAttrModel(code: string, element: Node): ClassAttrModel {
         : 'This className has no plain string literal to add to.'
   }
 
+  const forwardsClassName = classIndex >= 0 && mentionsClassName(attributes[classIndex]!.value as Node | null)
   return {
     info: {
       kind,
@@ -298,10 +307,30 @@ function classAttrModel(code: string, element: Node): ClassAttrModel {
       canAdd: addRefusal === null,
       addRefusal,
       spreadAfter,
+      forwardsClassName,
+      mergesClassName: forwardsClassName && (callee === 'cn' || callee === 'twMerge'),
     },
     parts,
     insertAt,
   }
+}
+
+/** Whether an expression reads a `className` variable or a `.className` property anywhere inside it. */
+function mentionsClassName(node: Node | null): boolean {
+  if (!node || typeof node !== 'object') return false
+  if (node.type === 'Identifier' && node.name === 'className') return true
+  if (node.type === 'MemberExpression' && !node.computed && node.property?.type === 'Identifier' && node.property.name === 'className') {
+    return true
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'type' || key === 'start' || key === 'end') continue
+    if (Array.isArray(value)) {
+      if (value.some((item) => item && typeof item === 'object' && typeof item.type === 'string' && mentionsClassName(item as Node))) return true
+    } else if (value && typeof value === 'object' && typeof (value as Node).type === 'string' && mentionsClassName(value as Node)) {
+      return true
+    }
+  }
+  return false
 }
 
 /** Looks through parentheses and TypeScript-only wrappers (`as const`, `satisfies`, `!`). */

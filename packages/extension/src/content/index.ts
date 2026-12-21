@@ -8,6 +8,7 @@
 // not load content scripts as ES modules.
 
 import { previewClasses } from '../edit/model.ts'
+import { domReady, evaluate, PENDING, type VerifyExpectation, type VerifyReading, type VerifyResult } from '../edit/verify.ts'
 import type { ContentCommand, ContentMessage, EditPreview, PageState, PickedElement } from '../messages.ts'
 import { anchorFor, documentAdapter, locate, type Anchor, type AnchorState } from '../queue/anchors.ts'
 import type { Described } from '../queue/payload.ts'
@@ -26,6 +27,10 @@ const STYLES_DEBOUNCE_MS = 150
 /** Annotations are looked for again this long after the page stops changing. */
 const TRACK_DEBOUNCE_MS = 250
 const FLASH_MS = 1600
+/** How long the check after an edit waits for Vite's hot reload to show it, and how often it looks. */
+const VERIFY_TIMEOUT_MS = 6000
+const VERIFY_INTERVAL_MS = 150
+const VERIFY_SETTLE_MS = 1500
 
 type Flagged = typeof globalThis & { [LOADED_FLAG]?: boolean }
 
@@ -49,6 +54,11 @@ function start(): void {
   let pickCount = 0
   /** What a drafted edit changed on the page, so it can be put back. */
   let previewed = new Map<Element, { className: string | null; text: { node: Text; value: string } | null }>()
+  /** Theme values shown on :root while a token edit is drafted, with what the inline style held before. */
+  let previewedTokens = new Map<string, { value: string; priority: string }>()
+  /** The selected element's computed styles before a token preview first changed them, for the check after saving. */
+  let tokenBaseline: Record<string, string> | null = null
+  let verifying = 0
   let frame = 0
   let stylesTimer: ReturnType<typeof setTimeout> | null = null
   // Watches the selected element's class and style attributes, and the <head> for CSS hot reloads.
@@ -86,6 +96,7 @@ function start(): void {
         break
       case 'clear-selection':
         endPreview(true)
+        tokenBaseline = null
         selected = null
         attributeObserver.disconnect()
         headObserver.disconnect()
@@ -111,6 +122,9 @@ function start(): void {
       case 'show-annotation':
         showAnnotation(message.anchor)
         break
+      case 'verify-edit':
+        void verifyEdit(message.expect).then(sendResponse, () => sendResponse(null))
+        return true
       default:
         return
     }
@@ -211,6 +225,7 @@ function start(): void {
     const ownStamp = element.getAttribute(STAMP_ATTR)
     const pickId = ++pickCount
     picked.pickId = pickId
+    tokenBaseline = null
     selected = { element, stamp: ownStamp, nth: ownStamp ? sameStampIndex(element, ownStamp) : 0, pickId, states: '' }
     setInspecting(false)
     watchSelected(element)
@@ -288,7 +303,14 @@ function start(): void {
   function showPreview(preview: EditPreview): void {
     const element = currentSelected()
     if (!selected || !element) return
-    const targets = selected.stamp ? sameStamp(selected.stamp) : [element]
+    showTokenPreview(preview.tokens ?? {})
+    const targets = selected.stamp && preview.targets !== 'selected' ? sameStamp(selected.stamp) : [element]
+    // Put back any element the last preview changed that this one leaves out (switching to "this use").
+    for (const [target, original] of previewed) {
+      if (targets.includes(target)) continue
+      restoreElement(target, original)
+      previewed.delete(target)
+    }
     for (const target of targets) {
       let original = previewed.get(target)
       if (!original) {
@@ -305,16 +327,110 @@ function start(): void {
     }
   }
 
+  /** Sets drafted theme values on :root, which wins over the @theme block's :root rule. */
+  function showTokenPreview(tokens: Record<string, string>): void {
+    const root = document.documentElement
+    const names = Object.keys(tokens).filter((name) => /^--[A-Za-z0-9_-]{1,100}$/.test(name))
+    if (names.length > 0 && !tokenBaseline) {
+      const element = currentSelected()
+      tokenBaseline = element ? computedSnapshot(element) : {}
+    }
+    for (const [name, saved] of previewedTokens) {
+      if (names.includes(name)) continue
+      restoreToken(name, saved)
+      previewedTokens.delete(name)
+    }
+    for (const name of names) {
+      if (!previewedTokens.has(name)) {
+        previewedTokens.set(name, { value: root.style.getPropertyValue(name), priority: root.style.getPropertyPriority(name) })
+      }
+      const value = String(tokens[name]).slice(0, 200)
+      if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value)
+    }
+    if (names.length > 0) scheduleStylesRead()
+  }
+
+  function restoreToken(name: string, saved: { value: string; priority: string }): void {
+    const root = document.documentElement
+    if (saved.value) root.style.setProperty(name, saved.value, saved.priority)
+    else root.style.removeProperty(name)
+  }
+
+  function restoreElement(target: Element, original: { className: string | null; text: { node: Text; value: string } | null }): void {
+    if (!target.isConnected) return
+    if (original.className === null) target.removeAttribute('class')
+    else if (target.getAttribute('class') !== original.className) target.setAttribute('class', original.className)
+    if (original.text && original.text.node.nodeValue !== original.text.value) original.text.node.nodeValue = original.text.value
+  }
+
   function endPreview(restore: boolean): void {
     if (restore) {
-      for (const [target, original] of previewed) {
-        if (!target.isConnected) continue
-        if (original.className === null) target.removeAttribute('class')
-        else if (target.getAttribute('class') !== original.className) target.setAttribute('class', original.className)
-        if (original.text && original.text.node.nodeValue !== original.text.value) original.text.node.nodeValue = original.text.value
-      }
+      for (const [target, original] of previewed) restoreElement(target, original)
+      for (const [name, saved] of previewedTokens) restoreToken(name, saved)
+      if (previewedTokens.size > 0) scheduleStylesRead()
     }
     previewed = new Map()
+    previewedTokens = new Map()
+  }
+
+  // --- check after an edit --------------------------------------------------
+
+  /**
+   * Reads the selected element again until it shows what the edit asked for,
+   * or until time runs out, and says what matches and what does not. The
+   * preview was put back before this runs, so what it sees is the hot
+   * reload's real result.
+   */
+  async function verifyEdit(raw: VerifyExpectation): Promise<VerifyResult> {
+    const run = ++verifying
+    const expect: VerifyExpectation = {
+      scope: raw?.scope === 'usage' || raw?.scope === 'token' ? raw.scope : 'definition',
+      present: Array.isArray(raw?.present) ? raw.present.filter((c) => typeof c === 'string') : [],
+      absent: Array.isArray(raw?.absent) ? raw.absent.filter((c) => typeof c === 'string') : [],
+      text: typeof raw?.text === 'string' ? raw.text : null,
+      tokens: Array.isArray(raw?.tokens) ? raw.tokens.filter((t) => typeof t?.name === 'string' && typeof t?.value === 'string') : [],
+    }
+    const before = tokenBaseline ?? (currentSelected() ? computedSnapshot(currentSelected()!) : {})
+    tokenBaseline = null
+    const deadline = performance.now() + VERIFY_TIMEOUT_MS
+    let readyAt: number | null = null
+    let last: VerifyResult = PENDING
+    for (;;) {
+      if (run !== verifying) return last // a newer save started its own check
+      const now = performance.now()
+      const reading = readForCheck(expect, before, false)
+      // Styles are read only once the DOM shows the change, since reading them walks every stylesheet.
+      const ready = domReady(expect, reading)
+      if (ready) readyAt ??= now
+      else readyAt = null
+      // Once the DOM shows the change, a failing style check gets a moment for Tailwind's CSS to arrive, then counts.
+      const final = now >= deadline || (readyAt !== null && now - readyAt >= VERIFY_SETTLE_MS)
+      const full = ready || final ? readForCheck(expect, before, true) : reading
+      last = evaluate(expect, full, final)
+      if (last.status === 'verified' || final) return last
+      await new Promise((resolve) => setTimeout(resolve, VERIFY_INTERVAL_MS))
+    }
+  }
+
+  function readForCheck(expect: VerifyExpectation, before: Record<string, string>, withStyles: boolean): VerifyReading {
+    const element = currentSelected()
+    if (!element) return { found: false, classes: [], text: '', styles: null, tokenValues: {}, before, others: { total: 0, matching: 0 } }
+    const rootStyle = getComputedStyle(document.documentElement)
+    const tokenValues: Record<string, string> = {}
+    for (const token of expect.tokens) tokenValues[token.name] = rootStyle.getPropertyValue(token.name).trim()
+    const others = selected?.stamp ? sameStamp(selected.stamp).filter((e) => e !== element) : []
+    return {
+      found: true,
+      classes: [...element.classList],
+      text: (element.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      styles: withStyles ? stylesFor(element).styles : null,
+      tokenValues,
+      before,
+      others: {
+        total: others.length,
+        matching: others.filter((e) => expect.present.every((c) => e.classList.contains(c)) && expect.absent.every((c) => !e.classList.contains(c))).length,
+      },
+    }
   }
 
   // --- annotations ----------------------------------------------------------
@@ -580,6 +696,17 @@ function isStyleChange(record: MutationRecord): boolean {
 
 function toBox(rect: DOMRect): Box {
   return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+}
+
+/** Every computed property of an element, by name, for comparing before and after a token edit. */
+function computedSnapshot(element: Element): Record<string, string> {
+  const style = getComputedStyle(element)
+  const out: Record<string, string> = {}
+  for (let i = 0; i < style.length; i++) {
+    const name = style.item(i)
+    if (!name.startsWith('--')) out[name] = style.getPropertyValue(name).trim()
+  }
+  return out
 }
 
 function sameStamp(stamp: string): Element[] {

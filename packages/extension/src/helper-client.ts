@@ -77,7 +77,26 @@ export interface EditResult {
   before: string
   after: string
   ms: number
+  /** "usage" when the edit went on the component element at the usage site. Absent from token edits. */
+  scope?: 'definition' | 'usage'
 }
+
+/** What the helper's usageTarget returns: the component element at a usage site, read from the file. Mirrors UsageTarget in @annotate/helper. */
+export interface UsageTarget {
+  file: string
+  line: number
+  column: number
+  name: string
+  component: string | null
+  fileHash: string
+  classAttr: ClassAttrInfo
+  text: TextInfo
+}
+
+/** What the helper's theme.lookup says about one token. Mirrors TokenLookup in @annotate/helper. */
+export type TokenLookup =
+  | { name: string; defined: true; file: string; line: number; value: string; inline: boolean }
+  | { name: string; defined: false; reason: 'default' | 'ambiguous'; places: Array<{ file: string; line: number }> }
 
 /** What the helper's undo returns. */
 export interface UndoResult {

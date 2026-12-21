@@ -14,7 +14,8 @@
 import { scanComponents, type ComponentScan } from '@annotate/vite-plugin'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { checkProjectFile, ResolveError } from './resolve.ts'
+import { analyzeElement, elementAt, offsetAt, type ClassAttrInfo, type TextInfo } from './jsx-edit.ts'
+import { checkProjectFile, hashText, ResolveError } from './resolve.ts'
 
 /** Where a parent component is rendered, checked against the file on disk. */
 export interface UsageSite {
@@ -50,6 +51,35 @@ export interface SharedUse {
   truncated: boolean
   /** True when the file limit stopped the scan early, so `count` may be low. */
   partial: boolean
+}
+
+/** A usage site checked for writing: the component element there, read from the file on disk. */
+export interface LocatedUsage {
+  realFile: string
+  /** Project-relative path with forward slashes. */
+  file: string
+  line: number
+  column: number
+  /** The tag as written there, such as `Button`. */
+  name: string
+  /** The component whose render holds this element, from the file's own source. */
+  component: string | null
+  code: string
+  /** UTF-16 offset of the element's `<`. */
+  offset: number
+  fileHash: string
+}
+
+/** What the panel needs to offer "this use" as a scope: the usage element's className and text, as written. */
+export interface UsageTarget {
+  file: string
+  line: number
+  column: number
+  name: string
+  component: string | null
+  fileHash: string
+  classAttr: ClassAttrInfo
+  text: TextInfo
 }
 
 const MAX_CANDIDATES = 8
@@ -118,6 +148,89 @@ function matchSite(scan: ComponentScan, candidate: OwnerCandidate): Omit<UsageSi
     .filter((e) => (e.name === candidate.name || e.name.split('.').pop() === short) && Math.abs(e.line - candidate.line) <= NEAR_LINES)
     .sort((a, b) => Math.abs(a.line - candidate.line) - Math.abs(b.line - candidate.line))
   return near[0] ? { ...near[0], grade: 'guess' } : null
+}
+
+/**
+ * Checks that a component element starts at `site` and that it renders
+ * `component`, defined in `definitionFile`: in that same file, or imported
+ * from it by a relative path or a common alias. This is the check before
+ * manual mode writes at a usage site, so a site the page made up, or an
+ * element of another component with the same name, is refused.
+ */
+export async function locateUsage(
+  realRoot: string,
+  definition: { file: string; component: string },
+  site: { file: unknown; line: unknown; column: unknown },
+): Promise<LocatedUsage> {
+  if (typeof site.file !== 'string' || !isPosition(site.line) || !isPosition(site.column)) {
+    throw new ResolveError('invalid-stamp', 'A usage site needs a file, line and column')
+  }
+  const { realFile, file } = await checkProjectFile(realRoot, site.file)
+  const code = await readFile(realFile, 'utf8')
+  let scan: ComponentScan | null = null
+  try {
+    scan = scanComponents(code, { filename: realFile })
+  } catch {
+    scan = null
+  }
+  if (!scan) throw new ResolveError('parse-error', `${file} does not parse`)
+  const element = scan.elements.find((e) => e.line === site.line && e.column === site.column)
+  if (!element) {
+    throw new ResolveError('stale', `No component element starts at ${file}:${site.line}:${site.column}. The file may have changed; pick the element again.`)
+  }
+  if (!rendersComponent(scan, file, element.name, definition)) {
+    throw new ResolveError(
+      'not-usage',
+      `The <${element.name}> at ${file}:${site.line} is not one the helper can tie to ${definition.component} in ${definition.file}. It follows direct imports, not re-exports through an index file.`,
+    )
+  }
+  return {
+    realFile,
+    file,
+    line: site.line,
+    column: site.column,
+    name: element.name,
+    component: element.component,
+    code,
+    offset: offsetAt(code, site.line, site.column),
+    fileHash: hashText(code),
+  }
+}
+
+/** `locateUsage`, plus the usage element's className and text for the panel. */
+export async function usageTarget(
+  realRoot: string,
+  definition: { file: string; component: string },
+  site: { file: unknown; line: unknown; column: unknown },
+): Promise<UsageTarget> {
+  const located = await locateUsage(realRoot, definition, site)
+  const node = elementAt(located.code, located.realFile, located.offset)
+  if (!node) throw new ResolveError('parse-error', `${located.file} does not parse`)
+  const { classAttr, text } = analyzeElement(located.code, node)
+  return {
+    file: located.file,
+    line: located.line,
+    column: located.column,
+    name: located.name,
+    component: located.component,
+    fileHash: located.fileHash,
+    classAttr,
+    text,
+  }
+}
+
+/** Whether the element name `name` in `file` refers to `definition.component` from `definition.file`. */
+function rendersComponent(scan: ComponentScan, file: string, name: string, definition: { file: string; component: string }): boolean {
+  if (file === definition.file && name === definition.component) return true
+  const target = withoutExtension(definition.file)
+  for (const binding of scan.imports) {
+    if (!importsFile(binding.source, file, target)) continue
+    if ((binding.imported === definition.component || (binding.imported === 'default' && binding.local === definition.component)) && name === binding.local) {
+      return true
+    }
+    if (binding.imported === '*' && name === `${binding.local}.${definition.component}`) return true
+  }
+  return false
 }
 
 /**

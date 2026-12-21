@@ -52,6 +52,8 @@ describe('resolveStamp', () => {
         canAdd: true,
         addRefusal: null,
         spreadAfter: false,
+        forwardsClassName: true,
+        mergesClassName: true,
       },
       text: { editable: false, value: null, reason: 'This element has no text of its own.' },
     })

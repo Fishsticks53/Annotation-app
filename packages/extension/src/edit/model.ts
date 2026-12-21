@@ -25,6 +25,10 @@ export interface ClassAttrInfo {
   canAdd: boolean
   addRefusal: string | null
   spreadAfter: boolean
+  /** The className reads a className prop, so classes set where the component is used reach this element. */
+  forwardsClassName: boolean
+  /** That prop goes through tailwind-merge, so a class set at the usage site replaces a clashing one. */
+  mergesClassName: boolean
 }
 
 /** What the helper's resolve says about the element's text (mirrors TextInfo in @annotate/helper). */

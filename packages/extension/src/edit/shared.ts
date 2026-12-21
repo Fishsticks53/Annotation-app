@@ -1,8 +1,8 @@
 // What the edit panel says before saving an edit that reaches more than the
 // picked element (spec: "Usage site vs definition site" and the Shared
-// components risk). v1 warns and then writes to the component; the scope
-// picker that could write at the usage site instead comes in v1.x. Kept free
-// of React and chrome.* APIs for tests.
+// components risk). When the scope picker (milestone 9) is on "the
+// component", the panel warns and asks for a second press; "this use" writes
+// at the usage site instead. Kept free of React and chrome.* APIs for tests.
 
 import type { SharedUse } from '../helper-client.ts'
 
@@ -30,7 +30,7 @@ export function saveWarning(
     const page = instances > 1 ? ` This page alone shows ${instances} of them.` : ''
     return {
       notice: `This edit changes every ${shared.component}. It is rendered in ${places} in your code, and the change goes into ${location.file}.${page}`,
-      confirm: `Saving changes every ${shared.component} (${places}), not just this one. Press Save again to go ahead, or ask your agent below to change only this use.`,
+      confirm: `Saving changes every ${shared.component} (${places}), not just this one. Press Save again to go ahead, or choose This use above to change only this one.`,
       saveLabel: `Save to every ${shared.component}`,
     }
   }
