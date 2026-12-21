@@ -2,7 +2,7 @@
 
 Click an element in a running React + Vite + Tailwind app, see exactly which Tailwind class or CSS rule set each style, then either save a class edit straight to the source file (manual mode) or hand a precise request to any coding agent (agent mode).
 
-This repo is at **milestone 8**, the last of v1: the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, manual mode (static Tailwind class swaps and plain text edits written straight to the source file, with undo), the annotation queue that agent mode hands to your coding agent, the CLI commands and skill file your agent uses to work through it, and the usage site and shared-component warning for elements inside components used in more than one place.
+This repo is at **milestone 9**, the first of v1.x. v1 (milestones 0 to 8) brought the demo app, the dev-only Vite plugin that tags every element with its source file and line, a local helper the extension pairs with to look those locations up, the extension's element picker, a side panel that shows where the picked element lives and where each of its styles comes from, manual mode (static Tailwind class swaps and plain text edits written straight to the source file, with undo), the annotation queue that agent mode hands to your coding agent, the CLI commands and skill file your agent uses to work through it, and the usage site and shared-component warning for elements inside components used in more than one place. Milestone 9 adds the scope picker (save an edit to this use, the component, or a theme token) and a check after every save that reads the element again and compares it with what you asked for.
 
 ## What's here
 
@@ -10,8 +10,8 @@ This repo is at **milestone 8**, the last of v1: the demo app, the dev-only Vite
 | --- | --- | --- |
 | `apps/demo` | React 19 + Vite 8 + Tailwind v4 pricing page built from shadcn-style components (`cn()`, `cva` variants) | Working |
 | `packages/vite-plugin` | Dev-only Vite plugin that stamps host JSX with `data-ann-loc="file:line:col"` | Working (milestone 1) |
-| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair`, `list` and the `resolve`, `relativize`, `applyEdit`, `undo` and `queue.*` RPCs (milestones 2, 4, 5, 6); `init`, `next`, `show`, `done`, `fail` and `watch` plus the agent skill file (milestone 7); the `usage` RPC and shared-component counts (milestone 8) |
-| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5); the annotation queue, with an offline copy (milestone 6); a main-world reader for React's owner stack, the usage site and the shared-component warning (milestone 8) |
+| `packages/helper` | Local Node helper and `annotate` CLI: source mapping, edits, annotation queue | `dev`, `pair`, `unpair`, `list` and the `resolve`, `relativize`, `applyEdit`, `undo` and `queue.*` RPCs (milestones 2, 4, 5, 6); `init`, `next`, `show`, `done`, `fail` and `watch` plus the agent skill file (milestone 7); the `usage` RPC and shared-component counts (milestone 8); `usageTarget`, `applyEdit` at a usage site, `theme.lookup` and `applyTokenEdit` (milestone 9) |
+| `packages/extension` | Chrome MV3 extension: content script picker plus a side panel (React + Tailwind) | Pairs with the helper (milestone 2); picker, layer cycling, freeze and the selected element's file, line, component and grade (milestone 3); style provenance (milestone 4); manual class and text edits with live preview and undo (milestone 5); the annotation queue, with an offline copy (milestone 6); a main-world reader for React's owner stack, the usage site and the shared-component warning (milestone 8); the scope picker, theme token editor and the check after saving (milestone 9) |
 
 The demo deliberately mixes the class forms the tool has to handle: plain string literals, a template literal, `cn()` with conditionals, and `cva` variants.
 
@@ -241,6 +241,45 @@ Library elements: an element with no stamp of its own still maps to its nearest 
 
 Checked by `packages/helper/test/usage.test.ts` (counting, import matching, owner checks against forged paths, the `usage` RPC, annotations), `packages/extension/test/owners.test.ts` and `main-world.test.ts` (stack parsing, source maps, React-shaped fiber objects) and `demo-usage.test.ts`: on a copy of the demo under a real Vite dev server, every component element's jsxDEV call in the served module maps back to its exact tag, and the helper places it there. Not checked yet: real React fibers in a real Chrome, and Windows paths.
 
+## Scope picker and the check after saving (milestone 9)
+
+Above **Save**, the edit panel now asks where the edit goes:
+
+| Scope | Writes to | Changes |
+| --- | --- | --- |
+| **This use** | The `<Component>` where this one is rendered, such as `<Button type="submit">` in `newsletter.tsx` | Only this use. Other uses of the component stay as they are |
+| **The component** | The element itself, inside the component (what milestone 5 always did) | Every use. A shared component still asks for a second press |
+| **The token** | A value in your `@theme` block, such as `--color-brand-600` in `src/index.css` | Every class that uses the token, across the app |
+
+The picker starts on **This use** when the component is rendered in more than one place and the usage site can be written, and on **The component** otherwise. A scope that can't be used is greyed out, with the reason on hover.
+
+**This use**, in detail:
+
+- The usage site is the first place in the owner chain (milestone 8) that the helper checks as a component element of the stamped element's component, in a project file that imports it from the component's file. A usage site graded **guess** is never written to.
+- Classes reach the element only if the component passes its `className` prop to it (`cn(base, className)`, `className={className}`, `props.className`). The helper checks this in the component's source and refuses otherwise ("PlanCard does not pass its className prop to this `<ul>`"). Only that prop name is recognised.
+- The chips show every class on the element. Classes written at the usage site can be swapped or removed there. Classes set inside the component (its literal, a `cva` variant, a prop) can be swapped, which adds the new class at the usage site: with `cn` or `twMerge` around the prop, tailwind-merge drops the old one, so `px-4` to `px-8` really replaces it. Without tailwind-merge both classes apply and the stylesheet decides; the panel says so. Removing a class set inside the component is refused for this use.
+- Text is edited where the usage site writes it: `<Button>Subscribe</Button>` makes the button's label editable even though `button.tsx` only renders `{children}`.
+- The preview shows the change on the picked element only.
+
+**The token**: the panel lists the theme variables behind the element's styles (from the style report) that the project defines once in its own `.css` files, with the classes on this element that use them and a colour swatch. Edit a value and the page previews it by setting the variable on `:root`. Saving rewrites only that value in the stylesheet, after checking it still holds what the panel showed. A new value must be one CSS value: no `;`, braces, comments, backslashes, `!important` or unbalanced brackets and quotes. Tokens that are Tailwind's own (not in your stylesheets) or defined in more than one place can't be changed here. With `@theme inline` the page shows the new value only after Tailwind rebuilds, and the panel says so.
+
+Both kinds of write use the same path as milestone 5: path checks, a per-file lock, the file checked again if it changed since you picked, an atomic write, and an entry in `.annotate/history.jsonl`, so **Undo last edit** takes back a usage-site or token edit too. The helper refuses either while an agent holds an annotation on the file being written.
+
+**The check after saving**: when a save lands, the extension puts the page back from the preview (so it doesn't mistake the draft for the result), then reads the element again until Vite's hot reload shows the change, for up to 6 seconds. It checks:
+
+- each new class is on the element and wins at least one style ("px-8 sets padding-left to 32px"), or waits on a state or breakpoint ("applies when hover"); a class that loses ("loses to px-4 for padding-left") or that no CSS rule styles is reported;
+- each removed or replaced class is gone, and the text reads as typed;
+- for a token, the variable on `:root` holds the new value and the element's styles that use it changed;
+- for the component scope, every element rendered from the same line changed; for this use, how many others were left alone.
+
+The result shows under the saved edit: a tick list, and when something doesn't match, a line pointing to **Undo last edit** or **Ask your agent**.
+
+RPC methods: `usageTarget` (`{ stamp, site: { file, line, column } }`, the usage element's className and text), `applyEdit` with `target: { file, line, column, fileHash }`, `theme.lookup` (`{ names }`) and `applyTokenEdit` (`{ file, changes: [{ name, from, to }] }`).
+
+Checked by `packages/helper/test/scope.test.ts` (className forwarding, usage-site checks against other components and stale positions, writes and undo at the usage site, the `@theme` scanner, value checks, token lookups and writes, the RPCs and the agent lock), `packages/extension/test/scope.test.ts` and `verify.test.ts` (scope choices, turning a draft into usage-site ops, token rows, and every kind of check result), and `demo-scope.test.ts`: on a copy of the demo under a real Vite dev server, **This use** swaps two of the Subscribe button's `cva` classes and its label in `newsletter.tsx`, tailwind-merge drops the old classes, `button.tsx` and the other Buttons stay the same, Tailwind serves CSS for the new classes, and undo restores the file byte for byte; a usage-site edit on PlanCard's `<ul>` is refused; and **The token** changes `--color-brand-600` and Tailwind serves the new value. Not checked yet: the panel, the live previews and the check's polling loop in a real Chrome, and Windows.
+
+Limits for now: a component that passes `className` under another name, or behind a renamed destructure (`className: cls`), is not recognised as forwarding it. A usage site that is itself inside a `.map()` changes every element that map renders. Token edits save one stylesheet at a time. Agent mode does not run the check yet when an agent marks an annotation done.
+
 ## Build order
 
 Source mapping comes first, because every later milestone depends on it.
@@ -256,3 +295,7 @@ Source mapping comes first, because every later milestone depends on it.
 | 6 | Annotation queue (done) |
 | 7 | CLI and skill file (done) |
 | 8 | Owner-stack fallback (done) |
+| 9 | Scope picker and verify-after-edit (done) |
+| 10 | Optional DevTools Protocol mode |
+| 11 | MCP in Code Mode |
+| 12 | Plain CSS and CSS Modules, then Next.js |

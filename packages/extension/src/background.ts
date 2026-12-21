@@ -11,9 +11,13 @@ import {
   discoverHelpers,
   type EditResult,
   type ResolvedLocation,
+  type TokenLookup,
   type UndoResult,
   type UsageSite,
+  type UsageTarget,
 } from './helper-client.ts'
+import { sanitizeExpectation, sanitizeVerifyResult } from './edit/verify-sanitize.ts'
+import type { VerifyExpectation } from './edit/verify.ts'
 import { gradeFor } from './content/layers.ts'
 import type { OwnerCandidate } from './content/owners.ts'
 import {
@@ -124,7 +128,13 @@ async function handle(port: chrome.runtime.Port, message: PanelRequestMessage): 
         await commandTab(message.tabId, { type: 'read-styles' })
         return reply({ ok: true })
       case 'apply-edit':
-        return reply({ ok: true, result: await applyEdit(message.tabId, message.change) })
+        return reply({ ok: true, result: await applyEdit(message.tabId, message.change, message.target ?? null, message.expect ?? null) })
+      case 'apply-token-edit':
+        return reply({ ok: true, result: await applyTokenEdit(message.tabId, message.file, message.changes, message.expect ?? null) })
+      case 'usage-target':
+        return reply({ ok: true, result: await usageTargetFor(message.tabId) })
+      case 'theme-lookup':
+        return reply({ ok: true, result: await themeLookup(message.names) })
       case 'undo':
         return reply({ ok: true, result: await undoEdit(message.tabId) })
       case 'preview':
@@ -599,29 +609,130 @@ async function askTab(tabId: number, message: ContentCommand): Promise<unknown> 
  * helper, which checks it again against the file on disk. A refusal comes
  * back as an outcome with the helper's reason, so the panel can show it.
  */
-async function applyEdit(tabId: number, change: unknown): Promise<EditOutcome> {
+async function applyEdit(tabId: number, change: unknown, rawTarget: unknown, rawExpect: unknown): Promise<EditOutcome> {
   const selection = (await readTab(tabId)).selection
   const location = selection?.location
   if (!selection || !location) return refused('no-selection', 'Pick an element first.')
   if (!selection.element.ownStamp || location.grade !== 'exact' || !selection.element.stamp) {
     return refused('not-exact', 'This element has no source stamp of its own, so it cannot be edited by hand. Its nearest stamped ancestor is a different element.')
   }
+  const target = sanitizeTarget(rawTarget)
+  if (rawTarget && !target) return refused('invalid-edit', 'The usage site to write to was not understood. Pick the element again.')
   let result: EditResult
   try {
     const live = await ensureConnection()
     result = await live.call<EditResult>(
       'applyEdit',
-      { stamp: selection.element.stamp, fileHash: location.fileHash, tag: location.tag, change },
+      { stamp: selection.element.stamp, fileHash: location.fileHash, tag: location.tag, change, ...(target ? { target } : {}) },
       10_000,
     )
   } catch (error) {
     return failure(error)
   }
-  // The file is written: keep the previewed look until the hot reload replaces it.
-  await commandTab(tabId, { type: 'end-preview', restore: false }).catch(() => {})
-  const edit: LastEdit = { kind: 'saved', file: result.file, line: result.line, before: result.before, after: result.after, ms: result.ms }
-  await refreshAfterEdit(tabId, selection.pickedAt, edit)
+  return afterSave(tabId, selection.pickedAt, result, target ? 'usage' : 'definition', sanitizeExpectation(rawExpect))
+}
+
+/** Changes theme token values in one of the project's stylesheets (the token scope). */
+async function applyTokenEdit(tabId: number, file: unknown, changes: unknown, rawExpect: unknown): Promise<EditOutcome> {
+  const selection = (await readTab(tabId)).selection
+  if (!selection?.location) return refused('no-selection', 'Pick an element first.')
+  let result: EditResult
+  try {
+    const live = await ensureConnection()
+    result = await live.call<EditResult>('applyTokenEdit', { file, changes }, 10_000)
+  } catch (error) {
+    return failure(error)
+  }
+  return afterSave(tabId, selection.pickedAt, result, 'token', sanitizeExpectation(rawExpect))
+}
+
+/**
+ * After a write: put the page back from the preview, so the check below sees
+ * the hot reload's real result rather than the draft; resolve the element
+ * again; then read the page until it shows what was asked for, or time runs
+ * out, and keep what the check found with the edit.
+ */
+async function afterSave(
+  tabId: number,
+  pickedAt: number,
+  result: EditResult,
+  scope: NonNullable<LastEdit['scope']>,
+  expect: VerifyExpectation | null,
+): Promise<EditOutcome> {
+  await commandTab(tabId, { type: 'end-preview', restore: true }).catch(() => {})
+  const edit: LastEdit = {
+    id: result.historyId,
+    kind: 'saved',
+    file: result.file,
+    line: result.line,
+    before: result.before,
+    after: result.after,
+    ms: result.ms,
+    scope,
+    checking: expect !== null,
+    verify: null,
+  }
+  await refreshAfterEdit(tabId, pickedAt, edit)
+  if (expect) void verifyAfterSave(tabId, pickedAt, edit.id, expect)
   return { ok: true, edit }
+}
+
+async function verifyAfterSave(tabId: number, pickedAt: number, editId: string, expect: VerifyExpectation): Promise<void> {
+  let verify: LastEdit['verify']
+  try {
+    verify = sanitizeVerifyResult(await askTab(tabId, { type: 'verify-edit', expect }))
+  } catch (error) {
+    verify = null
+    console.warn('[annotate] could not check the edit on the page', error)
+  }
+  const current = await readTab(tabId)
+  const selection = current.selection
+  if (!selection || selection.pickedAt !== pickedAt || selection.lastEdit?.id !== editId) return
+  const lastEdit: LastEdit = {
+    ...selection.lastEdit,
+    checking: false,
+    verify: verify ?? { status: 'timeout', checks: [], summary: 'The page could not be read to check the edit. Reload it to look.' },
+  }
+  await writeTab(tabId, { ...current, selection: { ...selection, lastEdit } })
+}
+
+/**
+ * Reads the selected element's usage site for writing (the "this use" scope):
+ * the first site of the checked owner chain, checked again by the helper
+ * against the stamped element's component.
+ */
+async function usageTargetFor(tabId: number): Promise<{ target: UsageTarget | null; error: string | null }> {
+  const selection = (await readTab(tabId)).selection
+  const site = selection?.usage?.chain[0]
+  if (!selection?.element.stamp || !selection.location) return { target: null, error: 'Pick an element first.' }
+  if (!site) return { target: null, error: null }
+  try {
+    const live = await ensureConnection()
+    const target = await live.call<UsageTarget>('usageTarget', {
+      stamp: selection.element.stamp,
+      site: { file: site.file, line: site.line, column: site.column },
+    })
+    return { target, error: null }
+  } catch (error) {
+    return { target: null, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function themeLookup(names: unknown): Promise<TokenLookup[]> {
+  const list = Array.isArray(names) ? names.filter((n): n is string => typeof n === 'string' && /^--[A-Za-z0-9_-]{1,100}$/.test(n)).slice(0, 100) : []
+  if (list.length === 0) return []
+  const live = await ensureConnection()
+  const answer = await live.call<{ tokens: TokenLookup[] }>('theme.lookup', { names: list })
+  return Array.isArray(answer?.tokens) ? answer.tokens : []
+}
+
+function sanitizeTarget(raw: unknown): { file: string; line: number; column: number; fileHash: string } | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const t = raw as Record<string, unknown>
+  const position = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1 && n <= 9_999_999
+  if (typeof t.file !== 'string' || t.file.length > 1024 || !position(t.line) || !position(t.column)) return null
+  if (typeof t.fileHash !== 'string' || !/^[0-9a-f]{64}$/.test(t.fileHash)) return null
+  return { file: t.file, line: t.line, column: t.column, fileHash: t.fileHash }
 }
 
 /** Undoes the newest edit the helper wrote, in whichever file it was. */
@@ -634,7 +745,18 @@ async function undoEdit(tabId: number): Promise<EditOutcome> {
     return failure(error)
   }
   await commandTab(tabId, { type: 'end-preview', restore: true }).catch(() => {})
-  const edit: LastEdit = { kind: 'undone', file: result.file, line: result.line, before: result.before, after: result.after, ms: null }
+  const edit: LastEdit = {
+    id: result.undid ? `undo:${result.undid}` : `undo:${Date.now()}`,
+    kind: 'undone',
+    file: result.file,
+    line: result.line,
+    before: result.before,
+    after: result.after,
+    ms: null,
+    scope: null,
+    checking: false,
+    verify: null,
+  }
   const selection = (await readTab(tabId)).selection
   if (selection) await refreshAfterEdit(tabId, selection.pickedAt, edit)
   return { ok: true, edit }

@@ -3,6 +3,8 @@
 // - content script <-> service worker, over chrome.runtime / chrome.tabs messages
 
 import type { ClassOp, ElementChange } from './edit/model.ts'
+import type { EditScope } from './edit/scope.ts'
+import type { VerifyExpectation, VerifyResult } from './edit/verify.ts'
 import type { HelperHealth, ResolvedLocation, UsageSite } from './helper-client.ts'
 import type { OwnerCandidate } from './content/owners.ts'
 import type { Grade } from './content/layers.ts'
@@ -77,6 +79,8 @@ export interface Selection {
 
 /** A saved or undone edit, for the panel to confirm. */
 export interface LastEdit {
+  /** The helper's history id for a save, or the undo's own id, so the panel can tell edits apart. */
+  id: string
   kind: 'saved' | 'undone'
   file: string
   line: number
@@ -84,6 +88,12 @@ export interface LastEdit {
   after: string
   /** Time to write, for saves. */
   ms: number | null
+  /** Where a save went: this use, the component, or a theme token. */
+  scope: EditScope | null
+  /** True while the page is being read again to check the save. */
+  checking: boolean
+  /** What the check after the save found. Null before it runs, and for undos. */
+  verify: VerifyResult | null
 }
 
 /** The answer to an edit or undo request. A refusal is an answer, not an error, so its reason reaches the panel. */
@@ -93,6 +103,18 @@ export type EditOutcome = { ok: true; edit: LastEdit } | { ok: false; reason: st
 export interface EditPreview {
   ops: ClassOp[]
   text: string | null
+  /** Which elements show it: every element from the same line (the component), or only the picked one (this use). Defaults to line. */
+  targets?: 'line' | 'selected'
+  /** Theme values to show on the page, set on :root (the token scope). */
+  tokens?: Record<string, string>
+}
+
+/** A usage site to write to, as the helper's usageTarget read it. */
+export interface UsageTargetRef {
+  file: string
+  line: number
+  column: number
+  fileHash: string
 }
 
 /** Everything the side panel shows for one tab. */
@@ -120,8 +142,24 @@ export type PanelRequest =
   | { type: 'clear'; tabId: number }
   | { type: 'retry'; tabId: number }
   | { type: 'refresh-styles'; tabId: number }
-  /** Saves a change to the selected element's source. Answered with an EditOutcome. */
-  | { type: 'apply-edit'; tabId: number; change: ElementChange }
+  /**
+   * Saves a change to the selected element's source, at the element itself or,
+   * with a target, at its usage site. Answered with an EditOutcome; the check
+   * against `expect` runs after and lands in the selection's lastEdit.
+   */
+  | { type: 'apply-edit'; tabId: number; change: ElementChange; target?: UsageTargetRef | null; expect?: VerifyExpectation | null }
+  /** Changes theme token values in one stylesheet. Answered with an EditOutcome. */
+  | {
+      type: 'apply-token-edit'
+      tabId: number
+      file: string
+      changes: Array<{ name: string; from: string; to: string }>
+      expect?: VerifyExpectation | null
+    }
+  /** Reads the selected element's usage site for writing. Answered with { target, error }. */
+  | { type: 'usage-target'; tabId: number }
+  /** Asks the helper where theme tokens are defined. Answered with TokenLookup[]. */
+  | { type: 'theme-lookup'; names: string[] }
   /** Undoes the newest edit the helper wrote. Answered with an EditOutcome. */
   | { type: 'undo'; tabId: number }
   /** Shows a drafted change on the page, or takes it back when preview is null. */
@@ -184,3 +222,5 @@ export type ContentCommand =
   | { type: 'track'; annotations: Array<{ id: string; anchor: Anchor }> }
   /** Scrolls to the element an anchor finds and outlines it for a moment. */
   | { type: 'show-annotation'; anchor: Anchor }
+  /** Reads the selected element again until it shows the expectation or time runs out. Answered with a VerifyResult. */
+  | { type: 'verify-edit'; expect: VerifyExpectation }

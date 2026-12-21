@@ -24,6 +24,8 @@ const info: ClassAttrInfo = {
   canAdd: true,
   addRefusal: null,
   spreadAfter: false,
+  forwardsClassName: false,
+  mergesClassName: false,
 }
 const text: TextInfo = { editable: true, value: 'Pricing', reason: null }
 const noText: TextInfo = { editable: false, value: null, reason: 'no text' }

@@ -11,8 +11,9 @@ import { EditError, EditManager } from './edits.ts'
 import { PairingManager } from './pairing.ts'
 import { relativizePaths } from './paths.ts'
 import { QueueError, QueueStore, type Annotation, type AnnotationStatus } from './queue.ts'
-import { ResolveError, parseStamp, resolveWithSharedUse } from './resolve.ts'
-import { verifyOwners } from './usage.ts'
+import { ResolveError, locateStamp, parseStamp, resolveWithSharedUse } from './resolve.ts'
+import { TokenError, applyTokenChanges, lookupTokens, parseTokenEdit } from './theme.ts'
+import { usageTarget, verifyOwners } from './usage.ts'
 import {
   RpcError,
   RpcErrorCode,
@@ -132,15 +133,21 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
    * an annotation on it, so the two never edit the same file at once.
    */
   async function refuseWhileAgentWorks(params: unknown) {
-    const stamp = typeof params === 'object' && params !== null ? (params as { stamp?: unknown }).stamp : undefined
+    const value = typeof params === 'object' && params !== null ? (params as { stamp?: unknown; target?: unknown }) : {}
     let file: string
     try {
-      file = parseStamp(stamp).file
+      // A usage-site edit writes the usage file, not the stamped one.
+      const target = value.target as { file?: unknown } | null | undefined
+      file = target && typeof target.file === 'string' ? target.file : parseStamp(value.stamp).file
     } catch {
       return // edits.apply reports the bad stamp itself
     }
+    await refuseFileWhileAgentWorks(file)
+  }
+
+  async function refuseFileWhileAgentWorks(file: string) {
     const { annotations } = await queue.list({ status: 'in_progress' })
-    const busy = annotations.find((a) => a.targets.some((t) => t.source?.file === file))
+    const busy = annotations.find((a) => a.targets.some((t) => t.source?.file === file || t.source?.usage?.file === file))
     if (busy) {
       throw new EditError(
         'agent-working',
@@ -207,6 +214,34 @@ export async function startHelper(options: HelperOptions): Promise<RunningHelper
         const params = typeof request.params === 'object' && request.params !== null ? (request.params as Record<string, unknown>) : {}
         return { chain: await verifyOwners(realRoot, params.owners) }
       }
+      case 'usageTarget':
+        // "This use" as a scope: checks that the usage site renders the stamped element's component, and reads its className.
+        try {
+          const params = typeof request.params === 'object' && request.params !== null ? (request.params as Record<string, unknown>) : {}
+          const located = await locateStamp(realRoot, params.stamp)
+          if (!located.component) throw new ResolveError('not-usage', 'This element is not inside a component, so it has no usage site.')
+          const site = (typeof params.site === 'object' && params.site !== null ? params.site : {}) as Record<string, unknown>
+          return await usageTarget(realRoot, { file: located.file, component: located.component }, { file: site.file, line: site.line, column: site.column })
+        } catch (error) {
+          if (error instanceof ResolveError) throw new RpcError(RpcErrorCode.ResolveFailed, error.message, { reason: error.code })
+          throw error
+        }
+      case 'theme.lookup': {
+        const names = typeof request.params === 'object' && request.params !== null ? (request.params as { names?: unknown }).names : undefined
+        if (!Array.isArray(names)) throw new RpcError(RpcErrorCode.InvalidParams, 'params.names must be a list of token names')
+        return { tokens: await lookupTokens(realRoot, names.filter((n): n is string => typeof n === 'string')) }
+      }
+      case 'applyTokenEdit':
+        try {
+          const { file, changes } = parseTokenEdit(request.params)
+          await refuseFileWhileAgentWorks(file)
+          const result = await edits.writeChecked(file, 'css', (css) => applyTokenChanges(css, file, changes))
+          log(`Changed ${changes.map((c) => c.name).join(', ')} in ${result.file}:${result.line} in ${result.ms} ms`)
+          return result
+        } catch (error) {
+          if (error instanceof TokenError) throw new RpcError(RpcErrorCode.EditFailed, error.message, { reason: error.code })
+          throw editRpcError(error)
+        }
       case 'applyEdit':
         try {
           await refuseWhileAgentWorks(request.params)

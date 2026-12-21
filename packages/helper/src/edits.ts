@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto'
 import { appendFile, chmod, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { EditRefusal, applyChange, parses, validateChange, type CheckedChange } from './jsx-edit.ts'
-import { ResolveError, checkProjectFile, hashText, locateStamp } from './resolve.ts'
+import { EditRefusal, analyzeElement, applyChange, elementAt, parses, validateChange, type CheckedChange } from './jsx-edit.ts'
+import { ResolveError, checkProjectFile, hashText, locateStamp, type ProjectFileKind } from './resolve.ts'
+import { locateUsage } from './usage.ts'
 import { ensureStateDir, isNotFound, statePath } from './state.ts'
 
 // Manual mode's writes. The helper is the only part that writes to disk, and
@@ -28,6 +29,21 @@ export interface EditRequest {
   /** Tag of the selected element, checked again when the file changed since. */
   tag: string
   change: CheckedChange
+  /**
+   * Where to write. Absent: at the stamped element (the component's
+   * definition). A usage site: on the component element that renders the
+   * stamped one there, such as `<Button>` in newsletter.tsx, so the change
+   * reaches only that use (the "this use" scope).
+   */
+  target: UsageTargetRequest | null
+}
+
+export interface UsageTargetRequest {
+  file: string
+  line: number
+  column: number
+  /** The usage file's hash when the panel read it (from the usageTarget RPC). */
+  fileHash: string
 }
 
 export interface EditResult {
@@ -44,6 +60,8 @@ export interface EditResult {
   after: string
   /** Time from the request to the file being written, in milliseconds. */
   ms: number
+  /** "definition" when the stamped element was written, "usage" when the usage site was. */
+  scope: 'definition' | 'usage'
 }
 
 export interface UndoResult {
@@ -90,6 +108,8 @@ interface HistoryUndo {
 
 type HistoryLine = HistoryEdit | HistoryUndo
 
+type LocatedStampShape = Awaited<ReturnType<typeof locateStamp>>
+
 export class EditManager {
   readonly #realRoot: string
   readonly #now: () => number
@@ -108,49 +128,135 @@ export class EditManager {
     const started = performance.now()
     const request = parseRequest(raw)
     const located = await this.#locate(request.stamp)
+    if (request.target) return this.#applyAtUsage(request, located, request.target, started)
     return this.#withLock(located.realFile, async () => {
       // Read again under the lock: another write may have landed while waiting.
       const current = await this.#locate(request.stamp)
-      const reresolved = current.fileHash !== request.fileHash
       if (current.tag !== request.tag) {
         throw new EditError('stale', `The file changed and ${current.file}:${current.line}:${current.column} is now a <${current.tag}>, not the <${request.tag}> you picked. Pick it again.`)
       }
-      await assertRoundTrips(current.realFile, current.code)
+      const reresolved = current.fileHash !== request.fileHash
+      return this.#applyAndWrite(current, request, reresolved, started, 'definition')
+    })
+  }
 
-      let next: string
+  /**
+   * Writes at a usage site: on the `<Component>` that renders the stamped
+   * element there. The stamp is checked as usual, and must sit inside a
+   * component that passes its className prop to it (for class changes); the
+   * usage site must be a component element of that component, in a project
+   * file that imports it.
+   */
+  async #applyAtUsage(request: EditRequest, located: LocatedStampShape, target: UsageTargetRequest, started: number): Promise<EditResult> {
+    if (located.tag !== request.tag) {
+      throw new EditError('stale', `The file changed and ${located.file}:${located.line}:${located.column} is now a <${located.tag}>, not the <${request.tag}> you picked. Pick it again.`)
+    }
+    if (!located.component) {
+      throw new EditError('not-usage', `${located.file}:${located.line} is not inside a component, so there is no usage site to write to.`)
+    }
+    if (request.change.ops.length > 0) {
+      const node = elementAt(located.code, located.realFile, located.offset)
+      if (!node) throw new EditError('parse-error', `${located.file} does not parse`)
+      const { classAttr } = analyzeElement(located.code, node)
+      if (!classAttr.forwardsClassName) {
+        throw new EditError(
+          'not-forwarded',
+          `${located.component} does not pass its className prop to this <${located.tag}>, so a class set where it is used would not reach it. Save to the component instead, or ask your agent.`,
+        )
+      }
+    }
+    const definition = { file: located.file, component: located.component }
+    const first = await this.#locateUsage(definition, target)
+    return this.#withLock(first.realFile, async () => {
+      const current = await this.#locateUsage(definition, target)
+      return this.#applyAndWrite(current, request, current.fileHash !== target.fileHash, started, 'usage')
+    })
+  }
+
+  /** Applies the change to the element at `current.offset` and writes the file. Runs under the file's lock. */
+  async #applyAndWrite(
+    current: { realFile: string; file: string; code: string; offset: number; fileHash: string },
+    request: EditRequest,
+    reresolved: boolean,
+    started: number,
+    scope: EditResult['scope'],
+  ): Promise<EditResult> {
+    await assertRoundTrips(current.realFile, current.code)
+    let next: string
+    try {
+      next = applyChange(current.code, current.realFile, current.offset, request.change)
+    } catch (error) {
+      if (error instanceof EditRefusal) throw new EditError(error.code, error.message)
+      throw error
+    }
+    if (next === current.code) throw new EditError('no-change', 'The edit leaves the file as it is.')
+    return this.#commit(current, next, reresolved, started, scope)
+  }
+
+  /**
+   * Writes new file content that the caller has checked, records it for
+   * undo, and describes the change. Runs under the file's lock.
+   */
+  async #commit(
+    current: { realFile: string; file: string; code: string; fileHash: string },
+    next: string,
+    reresolved: boolean,
+    started: number,
+    scope: EditResult['scope'],
+  ): Promise<EditResult> {
+    await this.#write(current.realFile, next)
+    const id = newId(this.#now())
+    const diff = changedRange(current.code, next)
+    await this.#record({
+      v: 1,
+      type: 'edit',
+      id,
+      at: new Date(this.#now()).toISOString(),
+      file: current.file,
+      start: diff.start,
+      before: diff.before,
+      after: diff.after,
+      beforeHash: current.fileHash,
+      afterHash: hashText(next),
+    })
+    return {
+      file: current.file,
+      line: lineOf(next, diff.start),
+      fileHash: hashText(next),
+      historyId: id,
+      reresolved,
+      before: lineAround(current.code, diff.start),
+      after: lineAround(next, diff.start),
+      ms: Math.round(performance.now() - started),
+      scope,
+    }
+  }
+
+  /**
+   * Writes a change that `prepare` works out from the file's current text,
+   * under the file's lock, with the same atomic write and undo history as
+   * element edits. Used for theme tokens in stylesheets.
+   */
+  async writeChecked(
+    file: string,
+    kind: ProjectFileKind,
+    prepare: (code: string) => string,
+  ): Promise<Omit<EditResult, 'scope'>> {
+    const started = performance.now()
+    const realFile = await this.#checkedPath(file, kind)
+    return this.#withLock(realFile, async () => {
+      let code: string
       try {
-        next = applyChange(current.code, current.realFile, current.offset, request.change)
+        code = await readFile(realFile, 'utf8')
       } catch (error) {
-        if (error instanceof EditRefusal) throw new EditError(error.code, error.message)
+        if (isNotFound(error)) throw new EditError('not-found', `${file} no longer exists.`)
         throw error
       }
-      if (next === current.code) throw new EditError('no-change', 'The edit leaves the file as it is.')
-
-      await this.#write(current.realFile, next)
-      const id = newId(this.#now())
-      const diff = changedRange(current.code, next)
-      await this.#record({
-        v: 1,
-        type: 'edit',
-        id,
-        at: new Date(this.#now()).toISOString(),
-        file: current.file,
-        start: diff.start,
-        before: diff.before,
-        after: diff.after,
-        beforeHash: current.fileHash,
-        afterHash: hashText(next),
-      })
-      return {
-        file: current.file,
-        line: lineOf(next, diff.start),
-        fileHash: hashText(next),
-        historyId: id,
-        reresolved,
-        before: lineAround(current.code, diff.start),
-        after: lineAround(next, diff.start),
-        ms: Math.round(performance.now() - started),
-      }
+      await assertRoundTrips(realFile, code)
+      const next = prepare(code)
+      if (next === code) throw new EditError('no-change', 'The edit leaves the file as it is.')
+      const { scope: _scope, ...result } = await this.#commit({ realFile, file, code, fileHash: hashText(code) }, next, false, started, 'definition')
+      return result
     })
   }
 
@@ -164,7 +270,8 @@ export class EditManager {
     const entry = history.filter((line): line is HistoryEdit => line.type === 'edit' && !undone.has(line.id)).at(-1)
     if (!entry) throw new EditError('nothing-to-undo', 'There is no edit to undo.')
 
-    const realFile = await this.#checkedPath(entry.file)
+    const kind: ProjectFileKind = /\.css$/i.test(entry.file) ? 'css' : 'jsx'
+    const realFile = await this.#checkedPath(entry.file, kind)
     return this.#withLock(realFile, async () => {
       let code: string
       try {
@@ -180,7 +287,7 @@ export class EditManager {
         )
       }
       const restored = code.slice(0, entry.start) + entry.before + code.slice(entry.start + entry.after.length)
-      if (hashText(restored) !== entry.beforeHash || !parses(restored, realFile)) {
+      if (hashText(restored) !== entry.beforeHash || (kind === 'jsx' && !parses(restored, realFile))) {
         throw new EditError('changed-since', `The history for ${entry.file} does not match the file, so nothing was changed.`)
       }
       await this.#write(realFile, restored)
@@ -214,10 +321,19 @@ export class EditManager {
     }
   }
 
-  /** Runs the same path checks as resolve on a file named in the history. */
-  async #checkedPath(file: string): Promise<string> {
+  async #locateUsage(definition: { file: string; component: string }, target: UsageTargetRequest) {
     try {
-      return (await checkProjectFile(this.#realRoot, file)).realFile
+      return await locateUsage(this.#realRoot, definition, target)
+    } catch (error) {
+      if (error instanceof ResolveError) throw new EditError(error.code, error.message)
+      throw error
+    }
+  }
+
+  /** Runs the same path checks as resolve on a file named in the history. */
+  async #checkedPath(file: string, kind: ProjectFileKind = 'jsx'): Promise<string> {
+    try {
+      return (await checkProjectFile(this.#realRoot, file, kind)).realFile
     } catch (error) {
       if (error instanceof ResolveError) {
         throw new EditError(error.code === 'not-found' ? 'changed-since' : error.code, error.message)
@@ -291,8 +407,17 @@ function parseRequest(raw: unknown): EditRequest {
     throw new EditError('invalid-edit', 'params.fileHash must be the hash resolve returned')
   }
   if (typeof value.tag !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(value.tag)) throw new EditError('invalid-edit', 'params.tag must be a tag name')
+  let target: UsageTargetRequest | null = null
+  if (value.target !== undefined && value.target !== null) {
+    const t = (typeof value.target === 'object' ? value.target : {}) as Record<string, unknown>
+    const position = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 1 && n <= 9_999_999
+    if (typeof t.file !== 'string' || !position(t.line) || !position(t.column) || typeof t.fileHash !== 'string' || !/^[0-9a-f]{64}$/.test(t.fileHash)) {
+      throw new EditError('invalid-edit', 'params.target must be a usage site with file, line, column and fileHash')
+    }
+    target = { file: t.file, line: t.line as number, column: t.column as number, fileHash: t.fileHash }
+  }
   try {
-    return { stamp: value.stamp, fileHash: value.fileHash, tag: value.tag, change: validateChange(value.change) }
+    return { stamp: value.stamp, fileHash: value.fileHash, tag: value.tag, change: validateChange(value.change), target }
   } catch (error) {
     if (error instanceof EditRefusal) throw new EditError(error.code, error.message)
     throw error
